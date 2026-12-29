@@ -1,0 +1,4 @@
+pyTelegramBotAPI
+openai
+opencv-python-headless
+requests
