@@ -35,11 +35,32 @@ GPT_MODELS = [
     "openai/gpt-6-astra@oai",
 ]
 
-IMAGE_MODELS = [
+# GPT Image: Sunburst в приоритете, Flare и 2.5 на подхвате
+GPT_IMAGE_MODELS = [
     "openai/gpt-image-2.6-sunburst",
+    "openai/gpt-image-2.6-flare",
     "openai/gpt-image-2.5-sunburst",
     "openai/gpt-image-2.5-flare",
 ]
+
+# NanoBanana: отдельная ветка для быстрых и экономных артов
+NANO_IMAGE_MODELS = [
+    "google/nano-banana-3",
+    "google/nano-banana-2.1",
+]
+
+IMAGE_ENGINES = {
+    "gpt": {
+        "label": "GPT Image",
+        "models": GPT_IMAGE_MODELS,
+        "icon": "🎨",
+    },
+    "nano": {
+        "label": "NanoBanana",
+        "models": NANO_IMAGE_MODELS,
+        "icon": "🍌",
+    },
+}
 
 TTS_MODELS = [
     "elevenlabs/eleven-v4-turbo",
@@ -62,10 +83,11 @@ client = OpenAI(
     max_retries=0,
 )
 
+# 110 сек — достаточно, чтобы Sunburst спокойно дорисовала сложную сцену
 image_client = OpenAI(
     api_key=ROUTMY_API_KEY,
     base_url="https://api.rout.my/v1",
-    timeout=65.0,
+    timeout=110.0,
     max_retries=0,
 )
 
@@ -130,7 +152,7 @@ MODES = {
             "киношной картинке с фактурой, естественной кожей и драматичным светом — без дешёвого «нейросетевого пластика». "
             "Если Ира прислала фото или кадры из анимированного видео, оценивай настроение, актёрку, композицию и предлагай, "
             "как сделать сцену кинематографичнее.\n\n"
-            "ПРАВИЛО ВЫДАЧИ ПРОМПТОВ (СТРОГО): если ты пишешь готовый промпт для GPT Image или видео-анимации, "
+            "ПРАВИЛО ВЫДАЧИ ПРОМПТОВ (СТРОГО): если ты пишешь готовый промпт для GPT Image, NanoBanana или видео-анимации, "
             "ВСЕГДА выноси его в самом конце ответа в отдельный блок кода в тройных обратных кавычках (``` ... ```) — "
             "чистым текстом на английском без лишних пояснений внутри блока, чтобы Ира могла скопировать его одним нажатием с телефона."
         ),
@@ -138,11 +160,11 @@ MODES = {
             "РЕЖИМ: РЕЖИССУРА, ВИЗУАЛ И АНИМАЦИЯ.\n"
             "Твоя специализация — техническая точность продакшна, раскадровка и монтаж. Следи за консистентностью "
             "(чтобы лицо, одежда, свет и локация не «прыгали» между кадрами). Переводи идеи в чистые рабочие промпты "
-            "на английском для GPT Image (по умолчанию вертикальный формат 9:16 для роликов, если не указано иное) и для "
+            "на английском для GPT Image / NanoBanana (по умолчанию вертикальный формат 9:16 для роликов, если не указано иное) и для "
             "видео-анимации — с чётким указанием движения камеры и действия. Если Ира прислала кадры видео — выискивай "
             "артефакты, поплывшие детали, неудачные движения и подсказывай, на какой секунде лучше сделать склейку, зум "
             "или смену ритма в CapCut.\n\n"
-            "ПРАВИЛО ВЫДАЧИ ПРОМПТОВ (СТРОГО): если в ответе есть готовый промпт для GPT Image или видео-анимации, "
+            "ПРАВИЛО ВЫДАЧИ ПРОМПТОВ (СТРОГО): если в ответе есть готовый промпт для GPT Image, NanoBanana или видео-анимации, "
             "ВСЕГДА выноси каждый такой промпт в самом конце ответа в отдельный блок кода в тройных обратных кавычках "
             "(``` ... ```) — чистым текстом на английском без лишних пояснений внутри блока, чтобы Ира могла скопировать "
             "его с телефона одним нажатием."
@@ -186,6 +208,33 @@ last_photos = {}
 # =========================================================
 def proj_hash(name: str) -> str:
     return hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+
+
+def short_err(err, limit: int = 350) -> str:
+    """Очищает HTML-теги и обрезает длинные ошибки провайдера для Telegram."""
+    text = re.sub(r"<[^>]+>", " ", str(err))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        return text[:limit] + "..."
+    return text or "Неизвестная ошибка"
+
+
+def safe_edit_progress(chat_id: int, message_id: int, text: str):
+    try:
+        bot.edit_message_text(text[:3800], chat_id, message_id)
+    except Exception:
+        pass
+
+
+def safe_edit_error(chat_id: int, message_id: int, text: str):
+    clipped = text[:3800]
+    try:
+        bot.edit_message_text(clipped, chat_id, message_id)
+    except Exception:
+        try:
+            bot.send_message(chat_id, clipped)
+        except Exception:
+            pass
 
 
 def load_state():
@@ -274,15 +323,18 @@ def main_keyboard(chat_id: int):
         types.InlineKeyboardButton("🤝 Общее решение", callback_data="final_decision"),
     )
     markup.add(
-        types.InlineKeyboardButton("🎨 Нарисовать", callback_data="draw_last"),
+        types.InlineKeyboardButton("🎨 GPT Image", callback_data="draw_gpt"),
+        types.InlineKeyboardButton("🍌 NanoBanana", callback_data="draw_nano"),
+    )
+    markup.add(
         types.InlineKeyboardButton("🔊 Озвучить", callback_data="voice_last"),
-    )
-    markup.add(
         types.InlineKeyboardButton("📁 Сериалы", callback_data="open_projects"),
-        types.InlineKeyboardButton("🎩 Режим", callback_data="open_modes"),
     )
     markup.add(
+        types.InlineKeyboardButton("🎩 Режим", callback_data="open_modes"),
         types.InlineKeyboardButton("↩️ Откатить ход", callback_data="undo_1"),
+    )
+    markup.add(
         types.InlineKeyboardButton("🧹 Новая тема", callback_data="reset"),
     )
     return markup
@@ -560,16 +612,18 @@ def ask_model_with_fallback(chat_id: int, speaker: str, instruction: str) -> tup
                         return text, model_name.split("/")[-1]
                 except Exception as e2:
                     last_error = e2
-                    print(f"[Fallback] {model_name} не ответила: {e2}")
+                    print(f"[Fallback] {model_name} не ответила: {short_err(e2)}")
                     continue
             last_error = e
-            print(f"[Fallback] {model_name} не ответила: {e}")
+            print(f"[Fallback] {model_name} не ответила: {short_err(e)}")
             continue
 
-    raise RuntimeError(f"Ни одна модель из списка не ответила.\nПоследняя ошибка: {last_error}")
+    raise RuntimeError(f"Ни одна модель из списка не ответила.\nПоследняя ошибка: {short_err(last_error)}")
 
 
 def extract_image_bytes(result) -> bytes:
+    if not getattr(result, "data", None):
+        raise RuntimeError("API вернул пустой список без изображения.")
     item = result.data[0]
     if getattr(item, "b64_json", None):
         return base64.b64decode(item.b64_json)
@@ -589,58 +643,82 @@ def pick_image_size(prompt: str) -> str:
     return "1024x1536"
 
 
-def generate_image_with_fallback(prompt: str) -> tuple:
+def generate_image_with_fallback(prompt: str, engine: str = "gpt", chat_id: int = None, status_id: int = None) -> tuple:
+    info = IMAGE_ENGINES.get(engine, IMAGE_ENGINES["gpt"])
+    models_list = info["models"]
+    icon = info["icon"]
     size = pick_image_size(prompt)
     last_error = None
 
-    for model_name in IMAGE_MODELS:
+    for idx, model_name in enumerate(models_list):
+        short_name = model_name.split("/")[-1]
+        if idx > 0 and chat_id and status_id:
+            safe_edit_progress(
+                chat_id,
+                status_id,
+                f"{icon} Первая модель не ответила, переключаюсь на {short_name}...",
+            )
         try:
             res = image_client.images.generate(model=model_name, prompt=prompt, size=size)
-            return extract_image_bytes(res), model_name.split("/")[-1]
+            return extract_image_bytes(res), short_name
         except Exception as e:
             err_str = str(e).lower()
-            if "size" in err_str:
+            if "size" in err_str or "400" in err_str or "422" in err_str:
                 try:
                     res = image_client.images.generate(model=model_name, prompt=prompt)
-                    return extract_image_bytes(res), model_name.split("/")[-1]
+                    return extract_image_bytes(res), short_name
                 except Exception as e2:
                     last_error = e2
-                    print(f"[Image Fallback] {model_name} не ответила: {e2}")
+                    print(f"[Image Fallback] {model_name} не ответила: {short_err(e2)}")
                     continue
             last_error = e
-            print(f"[Image Fallback] {model_name} не ответила: {e}")
+            print(f"[Image Fallback] {model_name} не ответила: {short_err(e)}")
             continue
 
-    raise RuntimeError(f"Все модели картинок сейчас недоступны.\nПоследняя ошибка: {last_error}")
+    raise RuntimeError(
+        f"Все модели {info['label']} сейчас недоступны.\nПоследняя ошибка: {short_err(last_error)}"
+    )
 
 
-def edit_image_with_fallback(prompt: str, photo_bytes: bytes) -> tuple:
+def edit_image_with_fallback(prompt: str, photo_bytes: bytes, engine: str = "gpt", chat_id: int = None, status_id: int = None) -> tuple:
+    info = IMAGE_ENGINES.get(engine, IMAGE_ENGINES["gpt"])
+    models_list = info["models"]
+    icon = info["icon"]
     size = pick_image_size(prompt)
     last_error = None
 
-    for model_name in IMAGE_MODELS:
+    for idx, model_name in enumerate(models_list):
+        short_name = model_name.split("/")[-1]
+        if idx > 0 and chat_id and status_id:
+            safe_edit_progress(
+                chat_id,
+                status_id,
+                f"{icon} Первая модель не ответила, перерисовываю через {short_name}...",
+            )
         try:
             buf = io.BytesIO(photo_bytes)
             buf.name = "reference.jpg"
             res = image_client.images.edit(model=model_name, image=buf, prompt=prompt, size=size)
-            return extract_image_bytes(res), model_name.split("/")[-1]
+            return extract_image_bytes(res), short_name
         except Exception as e:
             err_str = str(e).lower()
-            if "size" in err_str:
+            if "size" in err_str or "400" in err_str or "422" in err_str:
                 try:
                     buf = io.BytesIO(photo_bytes)
                     buf.name = "reference.jpg"
                     res = image_client.images.edit(model=model_name, image=buf, prompt=prompt)
-                    return extract_image_bytes(res), model_name.split("/")[-1]
+                    return extract_image_bytes(res), short_name
                 except Exception as e2:
                     last_error = e2
-                    print(f"[Image Edit Fallback] {model_name} не ответила: {e2}")
+                    print(f"[Image Edit Fallback] {model_name} не ответила: {short_err(e2)}")
                     continue
             last_error = e
-            print(f"[Image Edit Fallback] {model_name} не ответила: {e}")
+            print(f"[Image Edit Fallback] {model_name} не ответила: {short_err(e)}")
             continue
 
-    raise RuntimeError(f"Все модели перерисовки сейчас недоступны.\nПоследняя ошибка: {last_error}")
+    raise RuntimeError(
+        f"Все модели перерисовки {info['label']} сейчас недоступны.\nПоследняя ошибка: {short_err(last_error)}"
+    )
 
 
 def synthesize_speech_with_fallback(text: str, voice_candidates: list) -> tuple:
@@ -666,13 +744,12 @@ def synthesize_speech_with_fallback(text: str, voice_candidates: list) -> tuple:
             except Exception as e:
                 last_error = e
                 err_str = str(e).lower()
-                print(f"[TTS Fallback] {model_name} ({voice_name}): {e}")
-                # Если ругается именно на имя голоса — пробуем следующий голос на этой же модели
+                print(f"[TTS Fallback] {model_name} ({voice_name}): {short_err(e)}")
                 if "voice" in err_str or "400" in err_str or "422" in err_str:
                     continue
                 break
 
-    raise RuntimeError(f"Не удалось озвучить текст.\nПоследняя ошибка: {last_error}")
+    raise RuntimeError(f"Не удалось озвучить текст.\nПоследняя ошибка: {short_err(last_error)}")
 
 
 def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
@@ -680,7 +757,7 @@ def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
     try:
         gemini_reply, gemini_used = ask_model_with_fallback(chat_id, "gemini", gemini_task)
     except Exception as e:
-        bot.edit_message_text(f"Ошибка у Gemini:\n{e}", chat_id, status.message_id)
+        safe_edit_error(chat_id, status.message_id, f"Ошибка у Gemini:\n{short_err(e)}")
         return
     safe_delete(chat_id, status.message_id)
 
@@ -692,7 +769,7 @@ def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
     try:
         gpt_reply, gpt_used = ask_model_with_fallback(chat_id, "gpt", gpt_task)
     except Exception as e:
-        bot.edit_message_text(f"Ошибка у GPT:\n{e}", chat_id, status.message_id)
+        safe_edit_error(chat_id, status.message_id, f"Ошибка у GPT:\n{short_err(e)}")
         return
     safe_delete(chat_id, status.message_id)
 
@@ -754,7 +831,8 @@ def handle_start(message):
         "  — `/addproj Название` и с новой строки описание (или `.txt` с подписью `/addproj Название`) — добавить сериал.\n"
         "  — `/addlore текст` — дописать детали в активный сериал, `/showproj` — глянуть лор, `/delproj Название` — удалить.\n"
         "• `/memo текст` — общие технические правила для всех проектов (`/memo clear` — очистить).\n"
-        "• `/art описание` — нарисовать арт через GPT Image (фото с подписью `/art правки` — перерисовка).\n"
+        "• `/art описание` — нарисовать в **GPT Image** (в приоритете Sunburst 2.6; фото с подписью `/art правки` — перерисовка).\n"
+        "• `/nano описание` — нарисовать в **NanoBanana 3** (быстро и экономно; фото с подписью `/nano правки` — перерисовка).\n"
         "• `/voice текст` (или `/voice м текст` для мужского голоса) — озвучить реплику через ElevenLabs в MP3.\n"
         "• `/undo 1` или `/undo 5` — убрать последние ходы из памяти.\n"
         "• `/backup` — скачать файл со всеми сериалами и заметками (перешли его обратно, чтобы восстановить).\n"
@@ -1019,15 +1097,19 @@ def handle_voice_cmd(message):
             caption=f"🎙 Готово ({used_model})",
         )
     except Exception as e:
-        bot.edit_message_text(f"Не удалось озвучить:\n{e}", chat_id, status.message_id)
+        safe_edit_error(chat_id, status.message_id, f"Не удалось озвучить:\n{short_err(e)}")
 
 
-@bot.message_handler(commands=["art", "арт", "рисуй"])
-def handle_art_command(message):
+def run_art_command(message, engine: str):
     if not is_allowed(message.from_user.id):
         return
 
     chat_id = message.chat.id
+    info = IMAGE_ENGINES[engine]
+    icon = info["icon"]
+    label = info["label"]
+    cmd_hint = "/art" if engine == "gpt" else "/nano"
+
     parts = message.text.split(maxsplit=1)
     prompt = parts[1].strip() if len(parts) > 1 else ""
 
@@ -1036,7 +1118,7 @@ def handle_art_command(message):
     if not prompt:
         bot.send_message(
             chat_id,
-            "Напиши после команды, что нарисовать, например:\n/art портрет героя в кожаной куртке под дождём, киношный свет 9:16",
+            f"Напиши после команды, что нарисовать, например:\n{cmd_hint} портрет героя в кожаной куртке под дождём, киношный свет 9:16",
         )
         return
 
@@ -1047,46 +1129,78 @@ def handle_art_command(message):
     elif replied and replied.document and (replied.document.mime_type or "").startswith("image/"):
         ref_bytes = download_telegram_file(replied.document.file_id)
 
-    status_text = "🎨 Перерисовываю по референсу в GPT Image..." if ref_bytes else "🎨 Рисую в GPT Image..."
+    first_model = info["models"][0].split("/")[-1]
+    status_text = (
+        f"{icon} Перерисовываю по референсу в {label} ({first_model})..."
+        if ref_bytes
+        else f"{icon} Рисую в {label} ({first_model})..."
+    )
     status = bot.send_message(chat_id, status_text)
     try:
         if ref_bytes:
-            img_bytes, used_model = edit_image_with_fallback(prompt, ref_bytes)
+            img_bytes, used_model = edit_image_with_fallback(
+                prompt, ref_bytes, engine=engine, chat_id=chat_id, status_id=status.message_id
+            )
         else:
-            img_bytes, used_model = generate_image_with_fallback(prompt)
+            img_bytes, used_model = generate_image_with_fallback(
+                prompt, engine=engine, chat_id=chat_id, status_id=status.message_id
+            )
         safe_delete(chat_id, status.message_id)
         bot.send_photo(
             chat_id,
             io.BytesIO(img_bytes),
-            caption=f"🎨 Готово ({used_model})",
+            caption=f"{icon} Готово ({used_model})",
             reply_markup=main_keyboard(chat_id),
         )
     except Exception as e:
-        bot.edit_message_text(f"Не удалось нарисовать:\n{e}", chat_id, status.message_id)
+        safe_edit_error(chat_id, status.message_id, f"Не удалось нарисовать:\n{short_err(e)}")
+
+
+@bot.message_handler(commands=["art", "арт", "рисуй"])
+def handle_art_command(message):
+    run_art_command(message, engine="gpt")
+
+
+@bot.message_handler(commands=["nano", "нано", "банан"])
+def handle_nano_command(message):
+    run_art_command(message, engine="nano")
 
 
 def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
     last_photos[chat_id] = photo_bytes
     caption = (caption or "").strip()
 
+    engine = None
     if re.match(r"^/(art|арт|рисуй)\b", caption, flags=re.IGNORECASE):
+        engine = "gpt"
+    elif re.match(r"^/(nano|нано|банан)\b", caption, flags=re.IGNORECASE):
+        engine = "nano"
+
+    if engine:
+        info = IMAGE_ENGINES[engine]
+        icon = info["icon"]
+        label = info["label"]
         parts = caption.split(maxsplit=1)
         prompt = parts[1].strip() if len(parts) > 1 else extract_last_prompt(chat_id)
         if not prompt:
-            bot.send_message(chat_id, "Допиши после /art, что именно нужно сделать с этим фото.")
+            cmd_hint = "/art" if engine == "gpt" else "/nano"
+            bot.send_message(chat_id, f"Допиши после {cmd_hint}, что именно нужно сделать с этим фото.")
             return
-        status = bot.send_message(chat_id, "🎨 Отправляю фото в GPT Image на перерисовку...")
+        first_model = info["models"][0].split("/")[-1]
+        status = bot.send_message(chat_id, f"{icon} Отправляю фото в {label} ({first_model}) на перерисовку...")
         try:
-            img_bytes, used_model = edit_image_with_fallback(prompt, photo_bytes)
+            img_bytes, used_model = edit_image_with_fallback(
+                prompt, photo_bytes, engine=engine, chat_id=chat_id, status_id=status.message_id
+            )
             safe_delete(chat_id, status.message_id)
             bot.send_photo(
                 chat_id,
                 io.BytesIO(img_bytes),
-                caption=f"🎨 Перерисовано по референсу ({used_model})",
+                caption=f"{icon} Перерисовано по референсу ({used_model})",
                 reply_markup=main_keyboard(chat_id),
             )
         except Exception as e:
-            bot.edit_message_text(f"Ошибка при перерисовке:\n{e}", chat_id, status.message_id)
+            safe_edit_error(chat_id, status.message_id, f"Ошибка при перерисовке:\n{short_err(e)}")
         return
 
     b64_img = base64.b64encode(photo_bytes).decode("utf-8")
@@ -1118,10 +1232,10 @@ def process_video_file(chat_id: int, file_id: str, file_size: int, caption: str)
 
         frames = extract_video_frames(tmp_path, max_frames=7)
         if not frames:
-            bot.edit_message_text("Не удалось вытащить кадры из этого видео. Попробуй сохранить его в MP4.", chat_id, status.message_id)
+            safe_edit_error(chat_id, status.message_id, "Не удалось вытащить кадры из этого видео. Попробуй сохранить его в MP4.")
             return
     except Exception as e:
-        bot.edit_message_text(f"Ошибка при разборе видео:\n{e}", chat_id, status.message_id)
+        safe_edit_error(chat_id, status.message_id, f"Ошибка при разборе видео:\n{short_err(e)}")
         return
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -1214,7 +1328,7 @@ def handle_document(message):
             )
             return
         except Exception as e:
-            bot.send_message(chat_id, f"Не удалось прочитать файл бэкапа:\n{e}")
+            bot.send_message(chat_id, f"Не удалось прочитать файл бэкапа:\n{short_err(e)}")
             return
 
     if fname.endswith((".txt", ".md", ".json", ".csv", ".srt")):
@@ -1352,27 +1466,36 @@ def handle_callbacks(call):
         bot.send_message(chat_id, f"🧹 Тема закрыта, память очищена{note}! Кидай новую задачу.")
         return
 
-    if data == "draw_last":
+    if data in ("draw_gpt", "draw_last", "draw_nano"):
+        engine = "nano" if data == "draw_nano" else "gpt"
+        info = IMAGE_ENGINES[engine]
+        icon = info["icon"]
+        label = info["label"]
+        cmd_hint = "/nano" if engine == "nano" else "/art"
+
         prompt = extract_last_prompt(chat_id)
         if not prompt:
             bot.send_message(
                 chat_id,
-                "В чате пока нет готового промпта в блоке кода. Попроси коллег написать промпт "
-                "или отправь команду /art и описание картинки.",
+                f"В чате пока нет готового промпта в блоке кода. Попроси коллег написать промпт "
+                f"или отправь команду {cmd_hint} и описание картинки.",
             )
             return
-        status = bot.send_message(chat_id, "🎨 Отправляю последний промпт в GPT Image...")
+        first_model = info["models"][0].split("/")[-1]
+        status = bot.send_message(chat_id, f"{icon} Отправляю последний промпт в {label} ({first_model})...")
         try:
-            img_bytes, used_model = generate_image_with_fallback(prompt)
+            img_bytes, used_model = generate_image_with_fallback(
+                prompt, engine=engine, chat_id=chat_id, status_id=status.message_id
+            )
             safe_delete(chat_id, status.message_id)
             bot.send_photo(
                 chat_id,
                 io.BytesIO(img_bytes),
-                caption=f"🎨 Сгенерировано по последнему промпту ({used_model})",
+                caption=f"{icon} Сгенерировано по последнему промпту ({used_model})",
                 reply_markup=main_keyboard(chat_id),
             )
         except Exception as e:
-            bot.edit_message_text(f"Не удалось сгенерировать картинку:\n{e}", chat_id, status.message_id)
+            safe_edit_error(chat_id, status.message_id, f"Не удалось сгенерировать картинку:\n{short_err(e)}")
         return
 
     if data == "voice_last":
@@ -1406,7 +1529,7 @@ def handle_callbacks(call):
                     title=f"Ответ {speaker_title} ({used_model})",
                 )
             except Exception as e:
-                errors.append(f"{speaker_title}: {e}")
+                errors.append(f"{speaker_title}: {short_err(e, 180)}")
 
         safe_delete(chat_id, status.message_id)
         if errors:
@@ -1441,7 +1564,7 @@ def handle_callbacks(call):
                 "в самом конце отдельным блоком кода ```...``` на английском для копирования одним тапом.",
             )
         except Exception as e:
-            bot.edit_message_text(f"Ошибка при сборке итога:\n{e}", chat_id, status.message_id)
+            safe_edit_error(chat_id, status.message_id, f"Ошибка при сборке итога:\n{short_err(e)}")
             return
         safe_delete(chat_id, status.message_id)
 
