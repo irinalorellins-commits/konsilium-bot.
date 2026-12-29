@@ -6,11 +6,17 @@ import html
 import base64
 import hashlib
 import tempfile
+import threading
 import requests
 import cv2
 import telebot
 from telebot import types
 from openai import OpenAI
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 # =========================================================
 # 1. НАСТРОЙКИ (Ключи задаются в "Переменных окружения"
@@ -150,7 +156,7 @@ MODES = {
             "Твоя специализация — киноязык, атмосфера и режиссёрские приёмы. Помогай расписывать арку на 2–3 серии "
             "с клиффхэнгерами, подбирать выразительный свет, ракурсы, планы и движения камеры. Стремись к живой "
             "киношной картинке с фактурой, естественной кожей и драматичным светом — без дешёвого «нейросетевого пластика». "
-            "Если Ира прислала фото или кадры из анимированного видео, оценивай настроение, актёрку, композицию и предлагай, "
+            "Если Ира прислала фото, альбом вариантов или кадры из видео, оценивай настроение, актёрку, композицию и предлагай, "
             "как сделать сцену кинематографичнее.\n\n"
             "ПРАВИЛО ВЫДАЧИ ПРОМПТОВ (СТРОГО): если ты пишешь готовый промпт для GPT Image, NanoBanana или видео-анимации, "
             "ВСЕГДА выноси его в самом конце ответа в отдельный блок кода в тройных обратных кавычках (``` ... ```) — "
@@ -194,6 +200,8 @@ STATE_FILE = "bot_state.json"
 MAX_HISTORY = 45          # 15 полных раундов (Ира + Gemini + GPT) в контексте
 MAX_STORED_HISTORY = 90   # Запас в файле для откатов
 MAX_VISUAL_TURNS = 2      # Передаём картинки только из 2 последних визуальных сообщений
+ALBUM_WAIT_SEC = 2.0      # Сколько секунд ждать остальные фото из альбома
+MAX_ALBUM_PHOTOS = 10     # Максимум фото в одном альбоме
 
 histories = {}
 chat_modes = {}
@@ -201,6 +209,10 @@ project_memos = {}
 projects = {}
 active_projects = {}
 last_photos = {}
+
+state_lock = threading.Lock()
+media_groups = {}
+media_group_lock = threading.Lock()
 
 
 # =========================================================
@@ -258,26 +270,27 @@ def load_state():
 
 
 def save_state():
-    try:
-        clean_histories = {}
-        for cid, items in histories.items():
-            trimmed = items[-MAX_STORED_HISTORY:]
-            histories[cid] = trimmed
-            clean_histories[str(cid)] = [
-                {"author": it["author"], "text": it["text"]}
-                for it in trimmed
-            ]
-        payload = {
-            "histories": clean_histories,
-            "chat_modes": {str(k): v for k, v in chat_modes.items()},
-            "project_memos": {str(k): v for k, v in project_memos.items()},
-            "projects": {str(k): v for k, v in projects.items()},
-            "active_projects": {str(k): v for k, v in active_projects.items()},
-        }
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[State] Не удалось сохранить память: {e}")
+    with state_lock:
+        try:
+            clean_histories = {}
+            for cid, items in histories.items():
+                trimmed = items[-MAX_STORED_HISTORY:]
+                histories[cid] = trimmed
+                clean_histories[str(cid)] = [
+                    {"author": it["author"], "text": it["text"]}
+                    for it in trimmed
+                ]
+            payload = {
+                "histories": clean_histories,
+                "chat_modes": {str(k): v for k, v in chat_modes.items()},
+                "project_memos": {str(k): v for k, v in project_memos.items()},
+                "projects": {str(k): v for k, v in projects.items()},
+                "active_projects": {str(k): v for k, v in active_projects.items()},
+            }
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[State] Не удалось сохранить память: {e}")
 
 
 def undo_user_turns(chat_id: int, count: int) -> tuple:
@@ -431,6 +444,12 @@ def send_formatted(chat_id: int, raw_text: str, reply_markup=None):
             bot.send_message(chat_id, part, reply_markup=markup)
 
 
+def send_photo_bytes(chat_id: int, img_bytes: bytes, caption: str, reply_markup=None):
+    buf = io.BytesIO(img_bytes)
+    buf.name = "art.jpg"
+    bot.send_photo(chat_id, buf, caption=caption, reply_markup=reply_markup)
+
+
 def extract_last_prompt(chat_id: int) -> str:
     """Ищет последний промпт из блока ```...``` в истории чата."""
     history = histories.get(chat_id, [])
@@ -458,6 +477,25 @@ def clean_text_for_tts(text: str, max_chars: int = 1600) -> str:
 def download_telegram_file(file_id: str) -> bytes:
     file_info = bot.get_file(file_id)
     return bot.download_file(file_info.file_path)
+
+
+def compress_image_to_b64(photo_bytes: bytes, max_side: int = 1024) -> str:
+    """Сжимает тяжёлые фото перед отправкой в модели, чтобы альбомы летали быстро."""
+    if np is not None:
+        try:
+            arr = np.frombuffer(photo_bytes, np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                h, w = img.shape[:2]
+                scale = min(1.0, max_side / max(h, w))
+                if scale < 1.0:
+                    img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if ok:
+                    return base64.b64encode(buf.tobytes()).decode("utf-8")
+        except Exception:
+            pass
+    return base64.b64encode(photo_bytes).decode("utf-8")
 
 
 def encode_cv2_frame(frame, max_side: int = 768) -> str:
@@ -622,13 +660,20 @@ def ask_model_with_fallback(chat_id: int, speaker: str, instruction: str) -> tup
 
 
 def extract_image_bytes(result) -> bytes:
+    """Распаковывает картинку из b64_json, data-URI (data:image/...) или обычной ссылки."""
     if not getattr(result, "data", None):
         raise RuntimeError("API вернул пустой список без изображения.")
     item = result.data[0]
     if getattr(item, "b64_json", None):
-        return base64.b64decode(item.b64_json)
+        b64 = item.b64_json.strip()
+        if b64.startswith("data:") and "," in b64:
+            b64 = b64.split(",", 1)[1]
+        return base64.b64decode(b64)
     if getattr(item, "url", None):
-        resp = requests.get(item.url, timeout=60)
+        url = item.url.strip()
+        if url.startswith("data:") and "," in url:
+            return base64.b64decode(url.split(",", 1)[1])
+        resp = requests.get(url, timeout=60)
         resp.raise_for_status()
         return resp.content
     raise RuntimeError("API вернул пустой результат без изображения.")
@@ -825,7 +870,8 @@ def handle_start(message):
         f"Режим: **{mode_title}**\n"
         f"Активный сериал: **{active_proj}**\n\n"
         "Что я умею:\n"
-        "• Пиши текстом, кидай **фото**, **скрины статистики**, **сценарии (.txt/.md)** или **короткие видео до 20 МБ** — "
+        "• Пиши текстом, кидай **фото** (по одному или **альбомом сразу несколько штук** на сравнение), "
+        "**скрины статистики**, **сценарии (.txt/.md)** или **короткие видео до 20 МБ** — "
         "Gemini и GPT честно разберут всё вместе.\n"
         "• `/proj` (или кнопка **📁 Сериалы**) — полка сериалов.\n"
         "  — `/addproj Название` и с новой строки описание (или `.txt` с подписью `/addproj Название`) — добавить сериал.\n"
@@ -1146,9 +1192,9 @@ def run_art_command(message, engine: str):
                 prompt, engine=engine, chat_id=chat_id, status_id=status.message_id
             )
         safe_delete(chat_id, status.message_id)
-        bot.send_photo(
+        send_photo_bytes(
             chat_id,
-            io.BytesIO(img_bytes),
+            img_bytes,
             caption=f"{icon} Готово ({used_model})",
             reply_markup=main_keyboard(chat_id),
         )
@@ -1193,9 +1239,9 @@ def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
                 prompt, photo_bytes, engine=engine, chat_id=chat_id, status_id=status.message_id
             )
             safe_delete(chat_id, status.message_id)
-            bot.send_photo(
+            send_photo_bytes(
                 chat_id,
-                io.BytesIO(img_bytes),
+                img_bytes,
                 caption=f"{icon} Перерисовано по референсу ({used_model})",
                 reply_markup=main_keyboard(chat_id),
             )
@@ -1203,12 +1249,106 @@ def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
             safe_edit_error(chat_id, status.message_id, f"Ошибка при перерисовке:\n{short_err(e)}")
         return
 
-    b64_img = base64.b64encode(photo_bytes).decode("utf-8")
+    b64_img = compress_image_to_b64(photo_bytes)
     user_text = caption if caption else "Посмотрите это фото и честно разберите, что тут хорошо, а что стоит исправить."
     histories.setdefault(chat_id, []).append({
         "author": "user",
         "text": user_text,
         "images": [{"label": "Фото от Иры", "b64": b64_img, "mime": "image/jpeg"}],
+    })
+    save_state()
+    trigger_discussion(chat_id)
+
+
+def queue_album_photo(chat_id: int, mg_id: str, message_id: int, file_id: str, caption: str):
+    """Собирает все фото одного альбома и запускает обсуждение один раз."""
+    with media_group_lock:
+        group = media_groups.setdefault(
+            mg_id,
+            {"chat_id": chat_id, "items": [], "caption": "", "timer": None, "pending": 0},
+        )
+        group["pending"] += 1
+        if caption and caption.strip():
+            if group["caption"]:
+                group["caption"] += "\n" + caption.strip()
+            else:
+                group["caption"] = caption.strip()
+        if group["timer"]:
+            group["timer"].cancel()
+            group["timer"] = None
+
+    photo_bytes = None
+    try:
+        photo_bytes = download_telegram_file(file_id)
+    except Exception as e:
+        print(f"[Album] Не удалось скачать фото из альбома: {short_err(e)}")
+
+    with media_group_lock:
+        group = media_groups.get(mg_id)
+        if not group:
+            return
+        if photo_bytes:
+            group["items"].append((message_id, photo_bytes))
+        group["pending"] = max(0, group["pending"] - 1)
+        if group["pending"] == 0:
+            if group["timer"]:
+                group["timer"].cancel()
+            timer = threading.Timer(ALBUM_WAIT_SEC, flush_media_group, args=(mg_id,))
+            timer.daemon = True
+            group["timer"] = timer
+            timer.start()
+
+
+def flush_media_group(mg_id: str):
+    with media_group_lock:
+        group = media_groups.get(mg_id)
+        if not group or group["pending"] > 0:
+            return
+        media_groups.pop(mg_id, None)
+
+    chat_id = group["chat_id"]
+    caption = group["caption"].strip()
+    items = sorted(group["items"], key=lambda x: x[0])[:MAX_ALBUM_PHOTOS]
+    if not items:
+        return
+
+    # Если в альбоме оказалось всего 1 фото — обрабатываем как обычное
+    if len(items) == 1:
+        process_photo_bytes(chat_id, items[0][1], caption)
+        return
+
+    # Если альбом отправили с командой /art или /nano — перерисовываем первое фото
+    if re.match(r"^/(art|арт|рисуй|nano|нано|банан)\b", caption, flags=re.IGNORECASE):
+        bot.send_message(chat_id, "Перерисовка по референсу работает с одним фото — взяла первое из альбома.")
+        process_photo_bytes(chat_id, items[0][1], caption)
+        return
+
+    total = len(items)
+    last_photos[chat_id] = items[-1][1]
+
+    images_payload = [
+        {
+            "label": f"Фото {idx} из {total}",
+            "b64": compress_image_to_b64(img_bytes),
+            "mime": "image/jpeg",
+        }
+        for idx, (_, img_bytes) in enumerate(items, start=1)
+    ]
+
+    base_note = f"[Ира прислала альбом из {total} фото по порядку: Фото 1 — Фото {total}]"
+    if caption:
+        user_text = f"{base_note}\n{caption}"
+    else:
+        user_text = (
+            f"{base_note}\n"
+            "Сравните все фото по номерам (Фото 1, Фото 2 и т.д.): честно разберите плюсы и минусы "
+            "каждого варианта и скажите, какой лучше выбрать."
+        )
+
+    histories.setdefault(chat_id, []).append({
+        "author": "user",
+        "text": user_text,
+        "images": images_payload,
     })
     save_state()
     trigger_discussion(chat_id)
@@ -1271,7 +1411,11 @@ def handle_photo(message):
     if not is_allowed(message.from_user.id):
         bot.send_message(message.chat.id, "Извини, это закрытый продакшн-штаб 🔒")
         return
-    photo_bytes = download_telegram_file(message.photo[-1].file_id)
+    file_id = message.photo[-1].file_id
+    if message.media_group_id:
+        queue_album_photo(message.chat.id, message.media_group_id, message.message_id, file_id, message.caption)
+        return
+    photo_bytes = download_telegram_file(file_id)
     process_photo_bytes(message.chat.id, photo_bytes, message.caption)
 
 
@@ -1296,6 +1440,9 @@ def handle_document(message):
     fname = (doc.file_name or "file").lower()
 
     if mime.startswith("image/"):
+        if message.media_group_id:
+            queue_album_photo(chat_id, message.media_group_id, message.message_id, doc.file_id, message.caption)
+            return
         photo_bytes = download_telegram_file(doc.file_id)
         process_photo_bytes(chat_id, photo_bytes, message.caption)
         return
@@ -1370,7 +1517,7 @@ def handle_document(message):
 
     bot.send_message(
         chat_id,
-        "Я понимаю фото, короткие видео (до 20 МБ), текстовые файлы (.txt, .md, .json, .srt) и бэкап bot_state.json.",
+        "Я понимаю фото (по одному и альбомами), короткие видео (до 20 МБ), текстовые файлы (.txt, .md, .json, .srt) и бэкап bot_state.json.",
     )
 
 
@@ -1488,9 +1635,9 @@ def handle_callbacks(call):
                 prompt, engine=engine, chat_id=chat_id, status_id=status.message_id
             )
             safe_delete(chat_id, status.message_id)
-            bot.send_photo(
+            send_photo_bytes(
                 chat_id,
-                io.BytesIO(img_bytes),
+                img_bytes,
                 caption=f"{icon} Сгенерировано по последнему промпту ({used_model})",
                 reply_markup=main_keyboard(chat_id),
             )
