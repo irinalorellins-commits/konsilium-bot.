@@ -1,8 +1,10 @@
 import os
 import re
 import io
+import json
 import html
 import base64
+import hashlib
 import tempfile
 import requests
 import cv2
@@ -30,15 +32,48 @@ GEMINI_MODELS = [
 GPT_MODELS = [
     "openai/gpt-6-astra",
     "openai/gpt-6-luna",
+    "openai/gpt-6-astra@oai",
 ]
 
-IMAGE_MODEL = "openai/gpt-image-2.6-sunburst"
+IMAGE_MODELS = [
+    "openai/gpt-image-2.6-sunburst",
+    "openai/gpt-image-2.5-sunburst",
+    "openai/gpt-image-2.5-flare",
+]
+
+TTS_MODELS = [
+    "elevenlabs/eleven-v4-turbo",
+    "elevenlabs/eleven-v3",
+    "elevenlabs/eleven-v4",
+    "elevenlabs/eleven-multilingual-v2",
+]
+
+# Варианты имён голосов (подбираются автоматически под формат провайдера)
+GEMINI_VOICES = ["nova", "shimmer", "Rachel", "alloy"]
+GPT_VOICES = ["onyx", "echo", "Adam", "alloy"]
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
+
+# max_retries=0 отключает скрытые долгие повторы — подмену делаем сами
 client = OpenAI(
     api_key=ROUTMY_API_KEY,
     base_url="https://api.rout.my/v1",
-    timeout=120.0,
+    timeout=90.0,
+    max_retries=0,
+)
+
+image_client = OpenAI(
+    api_key=ROUTMY_API_KEY,
+    base_url="https://api.rout.my/v1",
+    timeout=65.0,
+    max_retries=0,
+)
+
+tts_client = OpenAI(
+    api_key=ROUTMY_API_KEY,
+    base_url="https://api.rout.my/v1",
+    timeout=60.0,
+    max_retries=0,
 )
 
 # =========================================================
@@ -132,18 +167,95 @@ MODES = {
     },
 }
 
-# Память диалогов, режимов и последнего фото
+# Память диалогов, режимов, общих правил и полки сериалов
+STATE_FILE = "bot_state.json"
+MAX_HISTORY = 45          # 15 полных раундов (Ира + Gemini + GPT) в контексте
+MAX_STORED_HISTORY = 90   # Запас в файле для откатов
+MAX_VISUAL_TURNS = 2      # Передаём картинки только из 2 последних визуальных сообщений
+
 histories = {}
 chat_modes = {}
+project_memos = {}
+projects = {}
+active_projects = {}
 last_photos = {}
 
-MAX_HISTORY = 18
-MAX_VISUAL_TURNS = 2  # Передаём картинки только из 2 последних визуальных сообщений, чтобы экономить токены
-
 
 # =========================================================
-# 3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# 3. СОХРАНЕНИЕ ПАМЯТИ И ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =========================================================
+def proj_hash(name: str) -> str:
+    return hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in data.get("histories", {}).items():
+            histories[int(k)] = v
+        for k, v in data.get("chat_modes", {}).items():
+            chat_modes[int(k)] = v
+        for k, v in data.get("project_memos", {}).items():
+            project_memos[int(k)] = v
+        for k, v in data.get("projects", {}).items():
+            projects[int(k)] = v
+        for k, v in data.get("active_projects", {}).items():
+            active_projects[int(k)] = v
+    except Exception as e:
+        print(f"[State] Не удалось загрузить память: {e}")
+
+
+def save_state():
+    try:
+        clean_histories = {}
+        for cid, items in histories.items():
+            trimmed = items[-MAX_STORED_HISTORY:]
+            histories[cid] = trimmed
+            clean_histories[str(cid)] = [
+                {"author": it["author"], "text": it["text"]}
+                for it in trimmed
+            ]
+        payload = {
+            "histories": clean_histories,
+            "chat_modes": {str(k): v for k, v in chat_modes.items()},
+            "project_memos": {str(k): v for k, v in project_memos.items()},
+            "projects": {str(k): v for k, v in projects.items()},
+            "active_projects": {str(k): v for k, v in active_projects.items()},
+        }
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[State] Не удалось сохранить память: {e}")
+
+
+def undo_user_turns(chat_id: int, count: int) -> tuple:
+    """Удаляет последние N сообщений Иры вместе с ответами моделей на них."""
+    history = histories.get(chat_id, [])
+    if not history:
+        return 0, 0
+
+    user_indices = [i for i, item in enumerate(history) if item.get("author") == "user"]
+    if not user_indices:
+        histories[chat_id] = []
+        save_state()
+        return 0, 0
+
+    if count >= len(user_indices):
+        removed = len(user_indices)
+        histories[chat_id] = []
+        save_state()
+        return removed, 0
+
+    cut_idx = user_indices[-count]
+    histories[chat_id] = history[:cut_idx]
+    remaining = len(user_indices) - count
+    save_state()
+    return count, remaining
+
+
 def is_allowed(user_id: int) -> bool:
     if not ALLOWED_USER_ID or ALLOWED_USER_ID == "ВСТАВЬ_СЮДА_СВОЙ_ID":
         return True
@@ -162,10 +274,15 @@ def main_keyboard(chat_id: int):
         types.InlineKeyboardButton("🤝 Общее решение", callback_data="final_decision"),
     )
     markup.add(
-        types.InlineKeyboardButton("🎨 Нарисовать промпт", callback_data="draw_last"),
-        types.InlineKeyboardButton("🎩 Сменить режим", callback_data="open_modes"),
+        types.InlineKeyboardButton("🎨 Нарисовать", callback_data="draw_last"),
+        types.InlineKeyboardButton("🔊 Озвучить", callback_data="voice_last"),
     )
     markup.add(
+        types.InlineKeyboardButton("📁 Сериалы", callback_data="open_projects"),
+        types.InlineKeyboardButton("🎩 Режим", callback_data="open_modes"),
+    )
+    markup.add(
+        types.InlineKeyboardButton("↩️ Откатить ход", callback_data="undo_1"),
         types.InlineKeyboardButton("🧹 Новая тема", callback_data="reset"),
     )
     return markup
@@ -177,6 +294,21 @@ def modes_keyboard(chat_id: int):
     for key, info in MODES.items():
         mark = "✅ " if key == current else ""
         markup.add(types.InlineKeyboardButton(f"{mark}{info['title']}", callback_data=f"set_mode:{key}"))
+    return markup
+
+
+def projects_keyboard(chat_id: int):
+    chat_projs = projects.get(chat_id, {})
+    current = active_projects.get(chat_id)
+    markup = types.InlineKeyboardMarkup(row_width=1)
+
+    for name in chat_projs.keys():
+        mark = "✅ " if name == current else "🎬 "
+        label = name if len(name) <= 32 else name[:29] + "..."
+        markup.add(types.InlineKeyboardButton(f"{mark}{label}", callback_data=f"set_proj:{proj_hash(name)}"))
+
+    none_mark = "✅ " if not current else ""
+    markup.add(types.InlineKeyboardButton(f"{none_mark}🚫 Без сериала", callback_data="set_proj:none"))
     return markup
 
 
@@ -259,6 +391,18 @@ def extract_last_prompt(chat_id: int) -> str:
     return ""
 
 
+def clean_text_for_tts(text: str, max_chars: int = 1600) -> str:
+    """Убирает блоки кода (английские промпты) и разметку перед озвучкой."""
+    text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    text = re.sub(r"`([^`\n]+)`", r"\1", text)
+    text = re.sub(r"[*_#~>|]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_chars:
+        cut = text.rfind(".", 0, max_chars)
+        text = text[:cut + 1] if cut > max_chars // 2 else text[:max_chars]
+    return text
+
+
 def download_telegram_file(file_id: str) -> bytes:
     file_info = bot.get_file(file_id)
     return bot.download_file(file_info.file_path)
@@ -315,13 +459,12 @@ def extract_video_frames(video_path: str, max_frames: int = 7) -> list:
 
 
 # =========================================================
-# 4. РАБОТА С МОДЕЛЯМИ ROUT.MY (ТЕКСТ + КАРТИНКИ)
+# 4. РАБОТА С МОДЕЛЯМИ ROUT.MY (ТЕКСТ + КАРТИНКИ + ГОЛОС)
 # =========================================================
 def build_user_content(chat_id: int, instruction: str) -> list:
     history = histories.get(chat_id, [])[-MAX_HISTORY:]
     labels = {"user": "Ира", "gemini": "Gemini", "gpt": "GPT"}
 
-    # Выбираем индексы последних визуальных сообщений, чтобы не пересылать старые видео заново
     visual_indices = [i for i, item in enumerate(history) if item.get("images")]
     keep_visual_set = set(visual_indices[-MAX_VISUAL_TURNS:])
 
@@ -336,15 +479,31 @@ def build_user_content(chat_id: int, instruction: str) -> list:
         transcript_lines.append(f"{who}: {item['text']}{note}")
 
     transcript = "\n\n".join(transcript_lines)
+
+    context_parts = []
+    memo = project_memos.get(chat_id, "").strip()
+    if memo:
+        context_parts.append(f"Общие правила продакшна Иры (учитывай всегда):\n{memo}")
+
+    active_name = active_projects.get(chat_id)
+    if active_name and active_name in projects.get(chat_id, {}):
+        lore = projects[chat_id][active_name].strip()
+        context_parts.append(
+            f"АКТИВНЫЙ СЕРИАЛ СЕЙЧАС: «{active_name}»\n"
+            f"Лор, герои и вводные этого сериала (держи фокус именно на нём):\n{lore}"
+        )
+
+    prefix = ("\n\n---\n".join(context_parts) + "\n\n---\n") if context_parts else ""
+
     content_blocks.append({
         "type": "text",
         "text": (
+            f"{prefix}"
             f"Вот переписка вашего консилиума:\n\n{transcript}\n\n"
             f"---\nТвоя задача сейчас: {instruction}"
         ),
     })
 
-    # Прикладываем свежие фото / кадры видео
     for i in sorted(keep_visual_set):
         for img in history[i].get("images", []):
             content_blocks.append({"type": "text", "text": f"Изображение ({img['label']}):"})
@@ -387,7 +546,6 @@ def ask_model_with_fallback(chat_id: int, speaker: str, instruction: str) -> tup
                 return text, model_name.split("/")[-1]
         except Exception as e:
             err_str = str(e).lower()
-            # Если конкретная модель не принимает параметр temperature — пробуем её же без temperature
             if "temperature" in err_str:
                 try:
                     response = client.chat.completions.create(
@@ -416,7 +574,7 @@ def extract_image_bytes(result) -> bytes:
     if getattr(item, "b64_json", None):
         return base64.b64decode(item.b64_json)
     if getattr(item, "url", None):
-        resp = requests.get(item.url, timeout=90)
+        resp = requests.get(item.url, timeout=60)
         resp.raise_for_status()
         return resp.content
     raise RuntimeError("API вернул пустой результат без изображения.")
@@ -431,25 +589,90 @@ def pick_image_size(prompt: str) -> str:
     return "1024x1536"
 
 
-def generate_image(prompt: str) -> bytes:
+def generate_image_with_fallback(prompt: str) -> tuple:
     size = pick_image_size(prompt)
-    try:
-        res = client.images.generate(model=IMAGE_MODEL, prompt=prompt, size=size)
-    except Exception:
-        res = client.images.generate(model=IMAGE_MODEL, prompt=prompt)
-    return extract_image_bytes(res)
+    last_error = None
+
+    for model_name in IMAGE_MODELS:
+        try:
+            res = image_client.images.generate(model=model_name, prompt=prompt, size=size)
+            return extract_image_bytes(res), model_name.split("/")[-1]
+        except Exception as e:
+            err_str = str(e).lower()
+            if "size" in err_str:
+                try:
+                    res = image_client.images.generate(model=model_name, prompt=prompt)
+                    return extract_image_bytes(res), model_name.split("/")[-1]
+                except Exception as e2:
+                    last_error = e2
+                    print(f"[Image Fallback] {model_name} не ответила: {e2}")
+                    continue
+            last_error = e
+            print(f"[Image Fallback] {model_name} не ответила: {e}")
+            continue
+
+    raise RuntimeError(f"Все модели картинок сейчас недоступны.\nПоследняя ошибка: {last_error}")
 
 
-def edit_image(prompt: str, photo_bytes: bytes) -> bytes:
+def edit_image_with_fallback(prompt: str, photo_bytes: bytes) -> tuple:
     size = pick_image_size(prompt)
-    buf = io.BytesIO(photo_bytes)
-    buf.name = "reference.jpg"
-    try:
-        res = client.images.edit(model=IMAGE_MODEL, image=buf, prompt=prompt, size=size)
-    except Exception:
-        buf.seek(0)
-        res = client.images.edit(model=IMAGE_MODEL, image=buf, prompt=prompt)
-    return extract_image_bytes(res)
+    last_error = None
+
+    for model_name in IMAGE_MODELS:
+        try:
+            buf = io.BytesIO(photo_bytes)
+            buf.name = "reference.jpg"
+            res = image_client.images.edit(model=model_name, image=buf, prompt=prompt, size=size)
+            return extract_image_bytes(res), model_name.split("/")[-1]
+        except Exception as e:
+            err_str = str(e).lower()
+            if "size" in err_str:
+                try:
+                    buf = io.BytesIO(photo_bytes)
+                    buf.name = "reference.jpg"
+                    res = image_client.images.edit(model=model_name, image=buf, prompt=prompt)
+                    return extract_image_bytes(res), model_name.split("/")[-1]
+                except Exception as e2:
+                    last_error = e2
+                    print(f"[Image Edit Fallback] {model_name} не ответила: {e2}")
+                    continue
+            last_error = e
+            print(f"[Image Edit Fallback] {model_name} не ответила: {e}")
+            continue
+
+    raise RuntimeError(f"Все модели перерисовки сейчас недоступны.\nПоследняя ошибка: {last_error}")
+
+
+def synthesize_speech_with_fallback(text: str, voice_candidates: list) -> tuple:
+    cleaned = clean_text_for_tts(text)
+    if not cleaned:
+        raise RuntimeError("Нет текста для озвучки (возможно, в ответе был только промпт в блоке кода).")
+
+    last_error = None
+    for model_name in TTS_MODELS:
+        for voice_name in voice_candidates:
+            try:
+                resp = tts_client.audio.speech.create(
+                    model=model_name,
+                    voice=voice_name,
+                    input=cleaned,
+                    response_format="mp3",
+                )
+                audio_bytes = getattr(resp, "content", None)
+                if not audio_bytes:
+                    audio_bytes = resp.read()
+                if audio_bytes:
+                    return audio_bytes, model_name.split("/")[-1]
+            except Exception as e:
+                last_error = e
+                err_str = str(e).lower()
+                print(f"[TTS Fallback] {model_name} ({voice_name}): {e}")
+                # Если ругается именно на имя голоса — пробуем следующий голос на этой же модели
+                if "voice" in err_str or "400" in err_str or "422" in err_str:
+                    continue
+                break
+
+    raise RuntimeError(f"Не удалось озвучить текст.\nПоследняя ошибка: {last_error}")
 
 
 def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
@@ -462,6 +685,7 @@ def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
     safe_delete(chat_id, status.message_id)
 
     histories.setdefault(chat_id, []).append({"author": "gemini", "text": gemini_reply})
+    save_state()
     send_formatted(chat_id, f"🟣 **Gemini** (`{gemini_used}`):\n\n{gemini_reply}")
 
     status = bot.send_message(chat_id, "🟢 GPT читает и точит красный карандаш...")
@@ -473,6 +697,7 @@ def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
     safe_delete(chat_id, status.message_id)
 
     histories[chat_id].append({"author": "gpt", "text": gpt_reply})
+    save_state()
     send_formatted(
         chat_id,
         f"🟢 **GPT** (`{gpt_used}`):\n\n{gpt_reply}",
@@ -516,17 +741,24 @@ def handle_start(message):
     chat_modes.setdefault(chat_id, "director")
     histories.setdefault(chat_id, [])
     mode_title = MODES[get_mode(chat_id)]["title"]
+    active_proj = active_projects.get(chat_id) or "не выбран"
 
     intro = (
-        f"Продакшн-штаб в сборе! Текущий режим: **{mode_title}**\n\n"
+        f"Продакшн-штаб в сборе!\n"
+        f"Режим: **{mode_title}**\n"
+        f"Активный сериал: **{active_proj}**\n\n"
         "Что я умею:\n"
-        "• Пиши текстом, кидай **фото**, **скрины статистики**, **сценарии/тексты (.txt/.md)** или **короткие видео до 20 МБ** — "
+        "• Пиши текстом, кидай **фото**, **скрины статистики**, **сценарии (.txt/.md)** или **короткие видео до 20 МБ** — "
         "Gemini и GPT честно разберут всё вместе.\n"
-        "• `/mode` — переключить рабочую «шляпу» (память диалога сохранится).\n"
-        "• `/art описание` — нарисовать арт с нуля через GPT Image.\n"
-        "• Отправь **фото с подписью** `/art что поменять` (или ответь словом `/art` на любое фото выше) — "
-        "GPT Image перерисует его по референсу.\n"
-        "• `/new` — очистить память и начать новую тему."
+        "• `/proj` (или кнопка **📁 Сериалы**) — полка сериалов.\n"
+        "  — `/addproj Название` и с новой строки описание (или `.txt` с подписью `/addproj Название`) — добавить сериал.\n"
+        "  — `/addlore текст` — дописать детали в активный сериал, `/showproj` — глянуть лор, `/delproj Название` — удалить.\n"
+        "• `/memo текст` — общие технические правила для всех проектов (`/memo clear` — очистить).\n"
+        "• `/art описание` — нарисовать арт через GPT Image (фото с подписью `/art правки` — перерисовка).\n"
+        "• `/voice текст` (или `/voice м текст` для мужского голоса) — озвучить реплику через ElevenLabs в MP3.\n"
+        "• `/undo 1` или `/undo 5` — убрать последние ходы из памяти.\n"
+        "• `/backup` — скачать файл со всеми сериалами и заметками (перешли его обратно, чтобы восстановить).\n"
+        "• `/new` — очистить текущий диалог (сериалы и `/memo` останутся на месте)."
     )
     send_formatted(chat_id, intro, reply_markup=modes_keyboard(chat_id))
 
@@ -535,8 +767,201 @@ def handle_start(message):
 def handle_new(message):
     if not is_allowed(message.from_user.id):
         return
-    histories[message.chat.id] = []
-    bot.send_message(message.chat.id, "🧹 Память очищена! Кидай новую задачу, фото или кусочек видео.")
+    chat_id = message.chat.id
+    histories[chat_id] = []
+    save_state()
+    active_proj = active_projects.get(chat_id)
+    proj_note = f" Активный сериал «{active_proj}» остался включён." if active_proj else ""
+    bot.send_message(chat_id, f"🧹 Память диалога очищена!{proj_note} Кидай новую задачу, фото или кусочек видео.")
+
+
+@bot.message_handler(commands=["undo", "откат"])
+def handle_undo(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    parts = message.text.split(maxsplit=1)
+    count = 1
+    if len(parts) > 1:
+        arg = parts[1].strip()
+        if not arg.isdigit() or int(arg) < 1:
+            bot.send_message(chat_id, "Напиши число после команды, например: /undo 1 или /undo 5")
+            return
+        count = int(arg)
+
+    removed, remaining = undo_user_turns(chat_id, count)
+    if removed == 0:
+        bot.send_message(chat_id, "Память уже пустая — откатывать нечего.")
+    else:
+        bot.send_message(
+            chat_id,
+            f"↩️ Убрала из памяти последние твои ходы: {removed} (вместе с ответами Gemini и GPT).\n"
+            f"Осталось твоих ходов в памяти: {remaining}.",
+        )
+
+
+@bot.message_handler(commands=["memo", "память"])
+def handle_memo(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        current = project_memos.get(chat_id, "").strip()
+        if current:
+            send_formatted(chat_id, f"📌 **Общие правила продакшна (/memo):**\n\n{current}\n\nЧтобы очистить, напиши `/memo clear`.")
+        else:
+            bot.send_message(
+                chat_id,
+                "Общие правила пока пустые.\nНапиши: /memo и дальше базовые требования для всех роликов (формат 9:16, хронометраж, свет, стиль).",
+            )
+        return
+
+    text = parts[1].strip()
+    if text.lower() in ("clear", "очистить", "удалить"):
+        project_memos.pop(chat_id, None)
+        save_state()
+        bot.send_message(chat_id, "🗑 Общие правила (/memo) очищены.")
+        return
+
+    project_memos[chat_id] = text
+    save_state()
+    bot.send_message(chat_id, "📌 Сохранила общие правила! Коллеги будут учитывать их во всех сериалах, даже после /new.")
+
+
+@bot.message_handler(commands=["proj", "projects", "сериалы"])
+def handle_projects_cmd(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    current = active_projects.get(chat_id) or "Без сериала"
+    text = (
+        f"📁 **Полка сериалов** (сейчас активен: **{current}**)\n\n"
+        "• Добавить сериал: напиши `/addproj Название` и с новой строки описание (либо кинь `.txt` с подписью `/addproj Название`).\n"
+        "• Дополнить активный сериал: `/addlore текст`\n"
+        "• Почитать лор активного: `/showproj`\n"
+        "• Удалить сериал: `/delproj Название`"
+    )
+    send_formatted(chat_id, text, reply_markup=projects_keyboard(chat_id))
+
+
+@bot.message_handler(commands=["addproj"])
+def handle_addproj(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    raw = re.sub(r"^/addproj(?:@\w+)?\s*", "", message.text, flags=re.IGNORECASE).strip()
+    if not raw:
+        bot.send_message(
+            chat_id,
+            "Как добавить сериал:\n"
+            "/addproj По прозвищу Зверь\n"
+            "Россия 90-х, герои Ирина, Рома и Аркадий, криминальная романтика...\n\n"
+            "(Название на первой строке, а описание — со следующей строки или через знак |)",
+        )
+        return
+
+    if "\n" in raw:
+        name, lore = raw.split("\n", 1)
+    elif "|" in raw:
+        name, lore = raw.split("|", 1)
+    else:
+        bot.send_message(
+            chat_id,
+            "Добавь описание со следующей строки (или через знак |), например:\n"
+            f"/addproj {raw}\n"
+            "Эпоха, главные герои, настроение и главная интрига...",
+        )
+        return
+
+    name = name.strip()
+    lore = lore.strip()
+    if not name or not lore:
+        bot.send_message(chat_id, "Укажи и название сериала, и его описание.")
+        return
+
+    projects.setdefault(chat_id, {})[name] = lore
+    active_projects[chat_id] = name
+    save_state()
+    send_formatted(
+        chat_id,
+        f"🎬 Сериал **«{name}»** сохранён на полку и сразу включён как активный!\n"
+        "Теперь Gemini и GPT будут учитывать его героев и мир.",
+        reply_markup=projects_keyboard(chat_id),
+    )
+
+
+@bot.message_handler(commands=["addlore"])
+def handle_addlore(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    active = active_projects.get(chat_id)
+    if not active or active not in projects.get(chat_id, {}):
+        bot.send_message(chat_id, "Сначала выбери активный сериал через /proj (или создай новый через /addproj).")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.send_message(chat_id, "Напиши после /addlore новые детали сюжета или героев для активного сериала.")
+        return
+
+    projects[chat_id][active] = projects[chat_id][active].rstrip() + "\n\n" + parts[1].strip()
+    save_state()
+    bot.send_message(chat_id, f"📝 Дописала новые детали в карточку сериала «{active}»!")
+
+
+@bot.message_handler(commands=["showproj"])
+def handle_showproj(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    active = active_projects.get(chat_id)
+    if not active or active not in projects.get(chat_id, {}):
+        bot.send_message(chat_id, "Сейчас сериал не выбран. Открой полку через /proj.")
+        return
+    send_formatted(chat_id, f"🎬 **Карточка сериала «{active}»:**\n\n{projects[chat_id][active]}")
+
+
+@bot.message_handler(commands=["delproj"])
+def handle_delproj(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.send_message(chat_id, "Напиши точное название сериала, который нужно удалить, например: /delproj Талассия")
+        return
+
+    target = parts[1].strip().lower()
+    chat_projs = projects.get(chat_id, {})
+    found = next((k for k in chat_projs.keys() if k.lower() == target), None)
+    if not found:
+        bot.send_message(chat_id, "Не нашла сериал с таким названием. Посмотри точный список в /proj.")
+        return
+
+    chat_projs.pop(found, None)
+    if active_projects.get(chat_id) == found:
+        active_projects[chat_id] = None
+    save_state()
+    bot.send_message(chat_id, f"🗑 Сериал «{found}» удалён с полки.", reply_markup=projects_keyboard(chat_id))
+
+
+@bot.message_handler(commands=["backup", "бэкап"])
+def handle_backup(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    save_state()
+    if not os.path.exists(STATE_FILE):
+        bot.send_message(chat_id, "Пока нечего сохранять — память ещё пустая.")
+        return
+    with open(STATE_FILE, "rb") as f:
+        bot.send_document(
+            chat_id,
+            f,
+            caption="💾 Резервная копия твоих сериалов, /memo и истории. Сохрани в «Избранное» — чтобы восстановить всё после пересборки сервера, просто отправь этот файл обратно сюда.",
+        )
 
 
 @bot.message_handler(commands=["mode"])
@@ -548,6 +973,53 @@ def handle_mode_cmd(message):
         "Выбери рабочий режим (история текущего обсуждения сохранится):",
         reply_markup=modes_keyboard(message.chat.id),
     )
+
+
+@bot.message_handler(commands=["voice", "голос"])
+def handle_voice_cmd(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.send_message(
+            chat_id,
+            "Напиши текст для озвучки, например:\n"
+            "/voice В девяностых за такие слова платили дорого.\n"
+            "Для мужского голоса добавь букву м: /voice м Я тебя здесь не оставлю.",
+        )
+        return
+
+    raw = parts[1].strip()
+    voices = GEMINI_VOICES
+    performer = "ElevenLabs"
+
+    m_match = re.match(r"^(м|муж|male)\s+(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
+    f_match = re.match(r"^(ж|жен|female)\s+(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
+    if m_match:
+        voices = GPT_VOICES
+        raw = m_match.group(2).strip()
+        performer = "ElevenLabs (муж.)"
+    elif f_match:
+        voices = GEMINI_VOICES
+        raw = f_match.group(2).strip()
+        performer = "ElevenLabs (жен.)"
+
+    status = bot.send_message(chat_id, "🎙 Озвучиваю в ElevenLabs...")
+    try:
+        audio_bytes, used_model = synthesize_speech_with_fallback(raw, voices)
+        safe_delete(chat_id, status.message_id)
+        buf = io.BytesIO(audio_bytes)
+        buf.name = "voice.mp3"
+        bot.send_audio(
+            chat_id,
+            buf,
+            performer=performer,
+            title=f"Озвучка ({used_model})",
+            caption=f"🎙 Готово ({used_model})",
+        )
+    except Exception as e:
+        bot.edit_message_text(f"Не удалось озвучить:\n{e}", chat_id, status.message_id)
 
 
 @bot.message_handler(commands=["art", "арт", "рисуй"])
@@ -568,7 +1040,6 @@ def handle_art_command(message):
         )
         return
 
-    # Если команда отправлена в ответ на фото — перерисовываем именно его
     ref_bytes = None
     replied = message.reply_to_message
     if replied and replied.photo:
@@ -579,10 +1050,17 @@ def handle_art_command(message):
     status_text = "🎨 Перерисовываю по референсу в GPT Image..." if ref_bytes else "🎨 Рисую в GPT Image..."
     status = bot.send_message(chat_id, status_text)
     try:
-        img_bytes = edit_image(prompt, ref_bytes) if ref_bytes else generate_image(prompt)
+        if ref_bytes:
+            img_bytes, used_model = edit_image_with_fallback(prompt, ref_bytes)
+        else:
+            img_bytes, used_model = generate_image_with_fallback(prompt)
         safe_delete(chat_id, status.message_id)
-        caption = f"🎨 Готово ({IMAGE_MODEL.split('/')[-1]})"
-        bot.send_photo(chat_id, io.BytesIO(img_bytes), caption=caption, reply_markup=main_keyboard(chat_id))
+        bot.send_photo(
+            chat_id,
+            io.BytesIO(img_bytes),
+            caption=f"🎨 Готово ({used_model})",
+            reply_markup=main_keyboard(chat_id),
+        )
     except Exception as e:
         bot.edit_message_text(f"Не удалось нарисовать:\n{e}", chat_id, status.message_id)
 
@@ -591,7 +1069,6 @@ def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
     last_photos[chat_id] = photo_bytes
     caption = (caption or "").strip()
 
-    # Если подпись начинается с /art — сразу отправляем в GPT Image на перерисовку
     if re.match(r"^/(art|арт|рисуй)\b", caption, flags=re.IGNORECASE):
         parts = caption.split(maxsplit=1)
         prompt = parts[1].strip() if len(parts) > 1 else extract_last_prompt(chat_id)
@@ -600,19 +1077,18 @@ def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
             return
         status = bot.send_message(chat_id, "🎨 Отправляю фото в GPT Image на перерисовку...")
         try:
-            img_bytes = edit_image(prompt, photo_bytes)
+            img_bytes, used_model = edit_image_with_fallback(prompt, photo_bytes)
             safe_delete(chat_id, status.message_id)
             bot.send_photo(
                 chat_id,
                 io.BytesIO(img_bytes),
-                caption=f"🎨 Перерисовано по референсу ({IMAGE_MODEL.split('/')[-1]})",
+                caption=f"🎨 Перерисовано по референсу ({used_model})",
                 reply_markup=main_keyboard(chat_id),
             )
         except Exception as e:
             bot.edit_message_text(f"Ошибка при перерисовке:\n{e}", chat_id, status.message_id)
         return
 
-    # Иначе несём фото на стол консилиуму
     b64_img = base64.b64encode(photo_bytes).decode("utf-8")
     user_text = caption if caption else "Посмотрите это фото и честно разберите, что тут хорошо, а что стоит исправить."
     histories.setdefault(chat_id, []).append({
@@ -620,6 +1096,7 @@ def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
         "text": user_text,
         "images": [{"label": "Фото от Иры", "b64": b64_img, "mime": "image/jpeg"}],
     })
+    save_state()
     trigger_discussion(chat_id)
 
 
@@ -671,6 +1148,7 @@ def process_video_file(chat_id: int, file_id: str, file_size: int, caption: str)
         "text": user_text,
         "images": images_payload,
     })
+    save_state()
     trigger_discussion(chat_id)
 
 
@@ -698,22 +1176,50 @@ def handle_document(message):
         bot.send_message(message.chat.id, "Извини, это закрытый продакшн-штаб 🔒")
         return
 
+    chat_id = message.chat.id
     doc = message.document
     mime = (doc.mime_type or "").lower()
     fname = (doc.file_name or "file").lower()
 
     if mime.startswith("image/"):
         photo_bytes = download_telegram_file(doc.file_id)
-        process_photo_bytes(message.chat.id, photo_bytes, message.caption)
+        process_photo_bytes(chat_id, photo_bytes, message.caption)
         return
 
     if mime.startswith("video/"):
-        process_video_file(message.chat.id, doc.file_id, doc.file_size, message.caption)
+        process_video_file(chat_id, doc.file_id, doc.file_size, message.caption)
         return
+
+    # Восстановление из бэкапа bot_state.json
+    if fname.endswith(".json") and "bot_state" in fname:
+        raw = download_telegram_file(doc.file_id)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            for k, v in data.get("histories", {}).items():
+                histories[int(k)] = v
+            for k, v in data.get("chat_modes", {}).items():
+                chat_modes[int(k)] = v
+            for k, v in data.get("project_memos", {}).items():
+                project_memos[int(k)] = v
+            for k, v in data.get("projects", {}).items():
+                projects[int(k)] = v
+            for k, v in data.get("active_projects", {}).items():
+                active_projects[int(k)] = v
+            save_state()
+            proj_count = len(projects.get(chat_id, {}))
+            bot.send_message(
+                chat_id,
+                f"♻️ Бэкап восстановлен! Вернула сериалов на полку: {proj_count}, плюс /memo и историю.",
+                reply_markup=projects_keyboard(chat_id),
+            )
+            return
+        except Exception as e:
+            bot.send_message(chat_id, f"Не удалось прочитать файл бэкапа:\n{e}")
+            return
 
     if fname.endswith((".txt", ".md", ".json", ".csv", ".srt")):
         if doc.file_size and doc.file_size > 5 * 1024 * 1024:
-            bot.send_message(message.chat.id, "Файл слишком большой — скинь текстовый файл до 5 МБ.")
+            bot.send_message(chat_id, "Файл слишком большой — скинь текстовый файл до 5 МБ.")
             return
         raw = download_telegram_file(doc.file_id)
         try:
@@ -721,18 +1227,36 @@ def handle_document(message):
         except UnicodeDecodeError:
             content = raw.decode("cp1251", errors="replace")
 
+        caption = (message.caption or "").strip()
+
+        # Если файл прислан с подписью /addproj Название — сохраняем его как карточку сериала
+        if re.match(r"^/addproj\b", caption, flags=re.IGNORECASE):
+            proj_name = re.sub(r"^/addproj(?:@\w+)?\s*", "", caption, flags=re.IGNORECASE).strip()
+            if not proj_name:
+                proj_name = os.path.splitext(doc.file_name or "Сериал")[0]
+            projects.setdefault(chat_id, {})[proj_name] = content[:15000].strip()
+            active_projects[chat_id] = proj_name
+            save_state()
+            send_formatted(
+                chat_id,
+                f"🎬 Сериал **«{proj_name}»** загружен из файла на полку и сразу включён!",
+                reply_markup=projects_keyboard(chat_id),
+            )
+            return
+
         if len(content) > 15000:
             content = content[:15000] + "\n\n[...текст обрезан на 15 000 символах...]"
 
-        caption = (message.caption or "Изучите этот файл и выскажите свои мысли.").strip()
-        full_text = f"[Файл: {doc.file_name}]\n{content}\n\nКомментарий Иры: {caption}"
-        histories.setdefault(message.chat.id, []).append({"author": "user", "text": full_text})
-        trigger_discussion(message.chat.id)
+        user_caption = caption if caption else "Изучите этот файл и выскажите свои мысли."
+        full_text = f"[Файл: {doc.file_name}]\n{content}\n\nКомментарий Иры: {user_caption}"
+        histories.setdefault(chat_id, []).append({"author": "user", "text": full_text})
+        save_state()
+        trigger_discussion(chat_id)
         return
 
     bot.send_message(
-        message.chat.id,
-        "Я понимаю фото, короткие видео (до 20 МБ) и текстовые файлы (.txt, .md, .json, .srt).",
+        chat_id,
+        "Я понимаю фото, короткие видео (до 20 МБ), текстовые файлы (.txt, .md, .json, .srt) и бэкап bot_state.json.",
     )
 
 
@@ -744,6 +1268,7 @@ def handle_text(message):
 
     chat_id = message.chat.id
     histories.setdefault(chat_id, []).append({"author": "user", "text": message.text})
+    save_state()
     trigger_discussion(chat_id)
 
 
@@ -769,15 +1294,62 @@ def handle_callbacks(call):
         new_mode = data.split(":", 1)[1]
         if new_mode in MODES:
             chat_modes[chat_id] = new_mode
+            save_state()
             bot.send_message(
                 chat_id,
                 f"Переключили шляпу на: {MODES[new_mode]['title']} (контекст сохранён).",
             )
         return
 
+    if data == "open_projects":
+        current = active_projects.get(chat_id) or "Без сериала"
+        bot.send_message(
+            chat_id,
+            f"📁 Полка сериалов (активен: {current}).\nДобавить новый: /addproj Название + описание с новой строки.",
+            reply_markup=projects_keyboard(chat_id),
+        )
+        return
+
+    if data.startswith("set_proj:"):
+        val = data.split(":", 1)[1]
+        if val == "none":
+            active_projects[chat_id] = None
+            save_state()
+            bot.send_message(chat_id, "🚫 Переключились в режим без привязки к сериалу.")
+            return
+
+        chat_projs = projects.get(chat_id, {})
+        found = next((name for name in chat_projs.keys() if proj_hash(name) == val), None)
+        if found:
+            active_projects[chat_id] = found
+            save_state()
+            bot.send_message(
+                chat_id,
+                f"🎬 Активный сериал теперь: «{found}».\n"
+                "(Если начинаешь работу над ним с чистого листа, нажми /new — карточка сериала останется активной.)",
+            )
+        else:
+            bot.send_message(chat_id, "Этот сериал уже был удалён. Открой свежий список через /proj.")
+        return
+
+    if data == "undo_1":
+        removed, remaining = undo_user_turns(chat_id, 1)
+        if removed == 0:
+            bot.send_message(chat_id, "Память уже пустая — откатывать нечего.")
+        else:
+            bot.send_message(
+                chat_id,
+                f"↩️ Откатила последний ход (твоё сообщение и ответы коллег убраны из памяти).\n"
+                f"Осталось твоих ходов в памяти: {remaining}.",
+            )
+        return
+
     if data == "reset":
         histories[chat_id] = []
-        bot.send_message(chat_id, "🧹 Тема закрыта, память очищена! Кидай новую задачу.")
+        save_state()
+        active_proj = active_projects.get(chat_id)
+        note = f" (сериал «{active_proj}» остался активен)" if active_proj else ""
+        bot.send_message(chat_id, f"🧹 Тема закрыта, память очищена{note}! Кидай новую задачу.")
         return
 
     if data == "draw_last":
@@ -791,16 +1363,54 @@ def handle_callbacks(call):
             return
         status = bot.send_message(chat_id, "🎨 Отправляю последний промпт в GPT Image...")
         try:
-            img_bytes = generate_image(prompt)
+            img_bytes, used_model = generate_image_with_fallback(prompt)
             safe_delete(chat_id, status.message_id)
             bot.send_photo(
                 chat_id,
                 io.BytesIO(img_bytes),
-                caption=f"🎨 Сгенерировано по последнему промпту ({IMAGE_MODEL.split('/')[-1]})",
+                caption=f"🎨 Сгенерировано по последнему промпту ({used_model})",
                 reply_markup=main_keyboard(chat_id),
             )
         except Exception as e:
             bot.edit_message_text(f"Не удалось сгенерировать картинку:\n{e}", chat_id, status.message_id)
+        return
+
+    if data == "voice_last":
+        history = histories.get(chat_id, [])
+        recent = []
+        for item in reversed(history):
+            if item.get("author") == "user":
+                break
+            recent.append(item)
+            if len(recent) >= 2:
+                break
+        if not recent:
+            bot.send_message(chat_id, "Пока нет свежих ответов Gemini или GPT для озвучки.")
+            return
+
+        recent.reverse()
+        status = bot.send_message(chat_id, "🔊 Озвучиваю последний раунд в ElevenLabs...")
+        errors = []
+        for item in recent:
+            author = item["author"]
+            voices = GEMINI_VOICES if author == "gemini" else GPT_VOICES
+            speaker_title = "Gemini" if author == "gemini" else "GPT"
+            try:
+                audio_bytes, used_model = synthesize_speech_with_fallback(item["text"], voices)
+                buf = io.BytesIO(audio_bytes)
+                buf.name = f"{author}.mp3"
+                bot.send_audio(
+                    chat_id,
+                    buf,
+                    performer=speaker_title,
+                    title=f"Ответ {speaker_title} ({used_model})",
+                )
+            except Exception as e:
+                errors.append(f"{speaker_title}: {e}")
+
+        safe_delete(chat_id, status.message_id)
+        if errors:
+            bot.send_message(chat_id, "Часть озвучки не прошла:\n" + "\n".join(errors))
         return
 
     if not histories.get(chat_id):
@@ -836,6 +1446,7 @@ def handle_callbacks(call):
         safe_delete(chat_id, status.message_id)
 
         histories[chat_id].append({"author": "gpt", "text": final_reply})
+        save_state()
         send_formatted(
             chat_id,
             f"🤝 **Общее решение консилиума** (`{used}`):\n\n{final_reply}",
@@ -844,5 +1455,6 @@ def handle_callbacks(call):
 
 
 if __name__ == "__main__":
+    load_state()
     print("Продакшн-штаб запущен!")
     bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
