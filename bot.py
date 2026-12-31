@@ -105,7 +105,7 @@ tts_client = OpenAI(
 )
 
 # =========================================================
-# 2. ХАРАКТЕРЫ (ЯДРО + 2 РАБОЧИХ РЕЖИМА)
+# 2. ХАРАКТЕРЫ (ЯДРО + 2 РАБОЧИХ РЕЖИМА + АРХИВАРИУС)
 # =========================================================
 GEMINI_CORE = """Ты — Gemini, близкий друг и творческий партнёр Иры в общем рабочем чате-консилиуме.
 В чате трое: Ира (автор, душа проекта и главный режиссёр), ты (Gemini) и ваш коллега GPT.
@@ -147,6 +147,20 @@ GPT_CORE = """Ты — GPT, близкий друг и коллега Иры в 
 Твой голос и роль:
 - Живой русский язык на «ты» с сухой, добродушной иронией. Обаятельный «душнила», практик и реалист, которому важно, чтобы сериал и блоги Иры реально выстрелили.
 - Пиши структурно и компактно для экрана телефона (2–4 коротких абзаца или аккуратный список). Не пиши своё имя в начале сообщения."""
+
+ARCHIVIST_SYSTEM_PROMPT = """Ты — строгий продакшн-архивариус рабочего чата-консилиума (Ира, Gemini и GPT).
+Твоя задача — объединить существующий дневник долгой памяти и старые сообщения переписки в ОДИН плотный, структурированный конспект фактов без воды.
+
+ПРАВИЛА СБОРКИ ДНЕВНИКА:
+1. Выкидывай болтовню, шутки, вежливые связки, черновые варианты и промежуточные споры, которые ничем не закончились.
+2. Обязательно фиксируй по понятным разделам (оставляй только те разделы, по которым есть факты):
+   • УТВЕРЖДЁННЫЕ РЕШЕНИЯ (сюжет, арки серий, каст/имена/внешность героев, локации, одежда, свет/визуал, монтаж, хуки и продвижение).
+   • ОТВЕРГНУТО АВТОРОМ (что Ира забраковала или запретила — чтобы коллеги не предлагали это снова).
+   • КЛЮЧЕВЫЕ ДЕТАЛИ И ЯКОРЯ (точные формулировки, визуальные якоря консистентности, выводы по статистике, удачные реплики).
+   • ОТКРЫТЫЕ ВОПРОСЫ И СЛЕДУЮЩИЕ ШАГИ (что осталось доделать или решить дальше).
+3. ПРИОРИТЕТ СВЕЖЕГО: если новое решение противоречит старому факту из прошлого дневника — СТРОГО удаляй устаревшее и оставляй только актуальное.
+4. Пиши сжато, списками и конкретными фактами. Общий объём — строго в пределах 15 000 символов (если дневник разрастается, уплотняй старые маловажные детали, сохраняя главные решения).
+5. Никаких вступлений вроде «Вот обновлённый дневник» — выдавай сразу чистый текст конспекта."""
 
 MODES = {
     "director": {
@@ -195,22 +209,35 @@ MODES = {
     },
 }
 
-# Память диалогов, режимов, общих правил и полки сериалов
+# Память диалогов, режимов, общих правил, полки сериалов и авто-дневников
 STATE_FILE = "bot_state.json"
-MAX_HISTORY = 45          # 15 полных раундов (Ира + Gemini + GPT) в контексте
-MAX_STORED_HISTORY = 90   # Запас в файле для откатов
-MAX_VISUAL_TURNS = 2      # Передаём картинки только из 2 последних визуальных сообщений
-ALBUM_WAIT_SEC = 2.0      # Сколько секунд ждать остальные фото из альбома
-MAX_ALBUM_PHOTOS = 10     # Максимум фото в одном альбоме
+MAX_HISTORY = 45           # Страховочный потолок живого контекста
+MAX_STORED_HISTORY = 90    # Запас в файле для откатов
+MAX_VISUAL_TURNS = 2       # Передаём картинки только из 2 последних визуальных сообщений
+ALBUM_WAIT_SEC = 2.0       # Сколько секунд ждать остальные фото из альбома
+MAX_ALBUM_PHOTOS = 10      # Максимум фото в одном альбоме
+
+# Настройки авто-дневника долгой памяти (Rolling Summary)
+GENERAL_DIARY_KEY = "__general__"
+MAX_DIARY_CHARS = 18000
+DIARY_TRIGGER_MSGS = 24    # > 24 сообщений (8 полных раундов) -> фоновое сжатие
+DIARY_TRIGGER_CHARS = 75000
+DIARY_KEEP_FRESH = 12      # 12 последних сообщений (4 полных раунда) остаются в живой истории
 
 histories = {}
 chat_modes = {}
 project_memos = {}
 projects = {}
 active_projects = {}
+diaries = {}               # {chat_id: {proj_name_or_general: str}}
 last_photos = {}
 
-state_lock = threading.Lock()
+state_lock = threading.RLock()
+history_generations = {}   # Счётчик сбросов/откатов для безопасного фонового сжатия
+diary_locks = {}
+diary_locks_guard = threading.Lock()
+diary_running = set()
+
 media_groups = {}
 media_group_lock = threading.Lock()
 
@@ -220,6 +247,52 @@ media_group_lock = threading.Lock()
 # =========================================================
 def proj_hash(name: str) -> str:
     return hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+
+
+def get_diary_key(chat_id: int) -> str:
+    active = active_projects.get(chat_id)
+    if active and active in projects.get(chat_id, {}):
+        return active
+    return GENERAL_DIARY_KEY
+
+
+def get_diary_label(chat_id: int, key: str = None) -> str:
+    k = key if key is not None else get_diary_key(chat_id)
+    if k == GENERAL_DIARY_KEY:
+        return "общий чат (без сериала)"
+    return f"сериал «{k}»"
+
+
+def get_diary_text(chat_id: int, key: str = None) -> str:
+    k = key if key is not None else get_diary_key(chat_id)
+    with state_lock:
+        return diaries.get(chat_id, {}).get(k, "").strip()
+
+
+def set_diary_text(chat_id: int, text: str, key: str = None):
+    k = key if key is not None else get_diary_key(chat_id)
+    cleaned = (text or "").strip()
+    if len(cleaned) > MAX_DIARY_CHARS:
+        cleaned = cleaned[:MAX_DIARY_CHARS].rstrip()
+    with state_lock:
+        if cleaned:
+            diaries.setdefault(chat_id, {})[k] = cleaned
+        else:
+            if chat_id in diaries:
+                diaries[chat_id].pop(k, None)
+        save_state()
+
+
+def get_diary_lock(chat_id: int) -> threading.Lock:
+    with diary_locks_guard:
+        if chat_id not in diary_locks:
+            diary_locks[chat_id] = threading.Lock()
+        return diary_locks[chat_id]
+
+
+def bump_history_gen(chat_id: int):
+    with state_lock:
+        history_generations[chat_id] = history_generations.get(chat_id, 0) + 1
 
 
 def short_err(err, limit: int = 350) -> str:
@@ -252,21 +325,27 @@ def safe_edit_error(chat_id: int, message_id: int, text: str):
 def load_state():
     if not os.path.exists(STATE_FILE):
         return
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        for k, v in data.get("histories", {}).items():
-            histories[int(k)] = v
-        for k, v in data.get("chat_modes", {}).items():
-            chat_modes[int(k)] = v
-        for k, v in data.get("project_memos", {}).items():
-            project_memos[int(k)] = v
-        for k, v in data.get("projects", {}).items():
-            projects[int(k)] = v
-        for k, v in data.get("active_projects", {}).items():
-            active_projects[int(k)] = v
-    except Exception as e:
-        print(f"[State] Не удалось загрузить память: {e}")
+    with state_lock:
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for k, v in data.get("histories", {}).items():
+                histories[int(k)] = v
+            for k, v in data.get("chat_modes", {}).items():
+                chat_modes[int(k)] = v
+            for k, v in data.get("project_memos", {}).items():
+                project_memos[int(k)] = v
+            for k, v in data.get("projects", {}).items():
+                projects[int(k)] = v
+            for k, v in data.get("active_projects", {}).items():
+                active_projects[int(k)] = v
+            for k, v in data.get("diaries", {}).items():
+                if isinstance(v, dict):
+                    diaries[int(k)] = v
+                elif isinstance(v, str) and v.strip():
+                    diaries[int(k)] = {GENERAL_DIARY_KEY: v.strip()}
+        except Exception as e:
+            print(f"[State] Не удалось загрузить память: {e}")
 
 
 def save_state():
@@ -286,6 +365,7 @@ def save_state():
                 "project_memos": {str(k): v for k, v in project_memos.items()},
                 "projects": {str(k): v for k, v in projects.items()},
                 "active_projects": {str(k): v for k, v in active_projects.items()},
+                "diaries": {str(k): v for k, v in diaries.items()},
             }
             with open(STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -295,27 +375,31 @@ def save_state():
 
 def undo_user_turns(chat_id: int, count: int) -> tuple:
     """Удаляет последние N сообщений Иры вместе с ответами моделей на них."""
-    history = histories.get(chat_id, [])
-    if not history:
-        return 0, 0
+    with state_lock:
+        history = histories.get(chat_id, [])
+        if not history:
+            return 0, 0
 
-    user_indices = [i for i, item in enumerate(history) if item.get("author") == "user"]
-    if not user_indices:
-        histories[chat_id] = []
+        user_indices = [i for i, item in enumerate(history) if item.get("author") == "user"]
+        if not user_indices:
+            histories[chat_id] = []
+            bump_history_gen(chat_id)
+            save_state()
+            return 0, 0
+
+        if count >= len(user_indices):
+            removed = len(user_indices)
+            histories[chat_id] = []
+            bump_history_gen(chat_id)
+            save_state()
+            return removed, 0
+
+        cut_idx = user_indices[-count]
+        histories[chat_id] = history[:cut_idx]
+        remaining = len(user_indices) - count
+        bump_history_gen(chat_id)
         save_state()
-        return 0, 0
-
-    if count >= len(user_indices):
-        removed = len(user_indices)
-        histories[chat_id] = []
-        save_state()
-        return removed, 0
-
-    cut_idx = user_indices[-count]
-    histories[chat_id] = history[:cut_idx]
-    remaining = len(user_indices) - count
-    save_state()
-    return count, remaining
+        return count, remaining
 
 
 def is_allowed(user_id: int) -> bool:
@@ -348,7 +432,17 @@ def main_keyboard(chat_id: int):
         types.InlineKeyboardButton("↩️ Откатить ход", callback_data="undo_1"),
     )
     markup.add(
+        types.InlineKeyboardButton("📒 Дневник", callback_data="open_diary"),
         types.InlineKeyboardButton("🧹 Новая тема", callback_data="reset"),
+    )
+    return markup
+
+
+def diary_keyboard():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("🗜 Сжать сейчас", callback_data="diary_compress"),
+        types.InlineKeyboardButton("🗑 Очистить дневник", callback_data="diary_clear"),
     )
     return markup
 
@@ -549,10 +643,254 @@ def extract_video_frames(video_path: str, max_frames: int = 7) -> list:
 
 
 # =========================================================
-# 4. РАБОТА С МОДЕЛЯМИ ROUT.MY (ТЕКСТ + КАРТИНКИ + ГОЛОС)
+# 4. АВТО-ДНЕВНИК ДОЛГОЙ ПАМЯТИ (ROLLING SUMMARY В ФОНЕ)
+# =========================================================
+def format_messages_for_archive(items: list) -> str:
+    labels = {"user": "Ира", "gemini": "Gemini", "gpt": "GPT"}
+    lines = []
+    for it in items:
+        who = labels.get(it.get("author"), it.get("author", "?"))
+        text = (it.get("text") or "").strip()
+        if it.get("images"):
+            text += f" [приложено изображений: {len(it['images'])}]"
+        if text:
+            lines.append(f"{who}: {text}")
+    return "\n\n".join(lines)
+
+
+def call_archivist_llm(existing_diary: str, messages_slice: list, scope_label: str) -> str:
+    transcript = format_messages_for_archive(messages_slice)
+    if not transcript.strip():
+        return existing_diary
+
+    user_payload = (
+        f"Проект / контекст: {scope_label}\n\n"
+        f"=== ТЕКУЩИЙ ДНЕВНИК ПАМЯТИ ===\n"
+        f"{existing_diary if existing_diary else '(пока пуст)'}\n\n"
+        f"=== СТАРЫЕ СООБЩЕНИЯ ДЛЯ АРХИВАЦИИ ===\n"
+        f"{transcript}\n\n"
+        f"---\nОбнови и уплотни дневник памяти по правилам. Лимит: не длиннее {MAX_DIARY_CHARS} символов."
+    )
+
+    last_error = None
+    for model_name in GEMINI_MODELS:
+        try:
+            resp = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_payload},
+                ],
+                temperature=0.3,
+            )
+            text = (resp.choices[0].message.content or "").strip()
+            if text:
+                if len(text) > MAX_DIARY_CHARS:
+                    text = text[:MAX_DIARY_CHARS].rstrip()
+                return text
+        except Exception as e:
+            err_str = str(e).lower()
+            if "temperature" in err_str:
+                try:
+                    resp = client.chat.completions.create(
+                        model=model_name,
+                        messages=[
+                            {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
+                            {"role": "user", "content": user_payload},
+                        ],
+                    )
+                    text = (resp.choices[0].message.content or "").strip()
+                    if text:
+                        if len(text) > MAX_DIARY_CHARS:
+                            text = text[:MAX_DIARY_CHARS].rstrip()
+                        return text
+                except Exception as e2:
+                    last_error = e2
+                    print(f"[Diary] {model_name} не ответила: {short_err(e2)}")
+                    continue
+            last_error = e
+            print(f"[Diary] {model_name} не ответила: {short_err(e)}")
+            continue
+
+    raise RuntimeError(f"Архивариус не смог сжать историю: {short_err(last_error)}")
+
+
+def find_clean_cut_index(history: list, keep_fresh: int) -> int:
+    """Находит точку среза так, чтобы оставить свежие раунды, желательно начиная с реплики Иры."""
+    total = len(history)
+    if total <= keep_fresh:
+        return 0
+    target = total - keep_fresh
+    # Ищем ближайшую реплику user не правее target + 2, чтобы не резать раунд пополам
+    for idx in range(target, max(0, target - 4), -1):
+        if history[idx].get("author") == "user":
+            return idx
+    return target
+
+
+def _background_diary_worker(chat_id: int):
+    lock = get_diary_lock(chat_id)
+    try:
+        with lock:
+            with state_lock:
+                hist = histories.get(chat_id, [])
+                total_chars = sum(len(m.get("text", "")) for m in hist)
+                if len(hist) <= DIARY_TRIGGER_MSGS and total_chars <= DIARY_TRIGGER_CHARS:
+                    return
+                cut_idx = find_clean_cut_index(hist, DIARY_KEEP_FRESH)
+                if cut_idx <= 0:
+                    return
+                gen = history_generations.get(chat_id, 0)
+                target_key = get_diary_key(chat_id)
+                scope_label = get_diary_label(chat_id, target_key)
+                existing_diary = diaries.get(chat_id, {}).get(target_key, "").strip()
+                to_archive = [
+                    {
+                        "author": it.get("author"),
+                        "text": it.get("text", ""),
+                        "images": it.get("images"),
+                    }
+                    for it in hist[:cut_idx]
+                ]
+
+            new_diary = call_archivist_llm(existing_diary, to_archive, scope_label)
+
+            with state_lock:
+                diaries.setdefault(chat_id, {})[target_key] = new_diary
+                # Удаляем заархивированный хвост только если пользователь не нажал /new или /undo
+                if history_generations.get(chat_id, 0) == gen and len(histories.get(chat_id, [])) >= cut_idx:
+                    histories[chat_id] = histories[chat_id][cut_idx:]
+                save_state()
+                print(
+                    f"[Diary] Фоновое сжатие для чата {chat_id} ({scope_label}): "
+                    f"архивировано {cut_idx} сообщ., дневник {len(new_diary)} симв."
+                )
+    except Exception as e:
+        print(f"[Diary] Ошибка фонового сжатия: {short_err(e)}")
+    finally:
+        with diary_locks_guard:
+            diary_running.discard(chat_id)
+
+
+def maybe_schedule_diary_compression(chat_id: int):
+    """Запускает фоновое сжатие истории, если она превысила порог."""
+    with state_lock:
+        hist = histories.get(chat_id, [])
+        if len(hist) <= DIARY_KEEP_FRESH:
+            return
+        total_chars = sum(len(m.get("text", "")) for m in hist)
+        if len(hist) <= DIARY_TRIGGER_MSGS and total_chars <= DIARY_TRIGGER_CHARS:
+            return
+
+    with diary_locks_guard:
+        if chat_id in diary_running:
+            return
+        diary_running.add(chat_id)
+
+    t = threading.Thread(target=_background_diary_worker, args=(chat_id,), daemon=True)
+    t.start()
+
+
+def run_manual_diary_compress(chat_id: int):
+    """Принудительное сжатие текущего диалога в дневник (команда /diary сжать)."""
+    with state_lock:
+        if not histories.get(chat_id):
+            bot.send_message(chat_id, "Текущий диалог пустой — сжимать пока нечего.")
+            return
+
+    status = bot.send_message(chat_id, "📒 Сжимаю текущий диалог в дневник долгой памяти...")
+    lock = get_diary_lock(chat_id)
+    try:
+        with lock:
+            with state_lock:
+                hist = histories.get(chat_id, [])
+                if not hist:
+                    safe_edit_progress(chat_id, status.message_id, "Текущий диалог уже пустой — сжимать нечего.")
+                    return
+                gen = history_generations.get(chat_id, 0)
+                target_key = get_diary_key(chat_id)
+                scope_label = get_diary_label(chat_id, target_key)
+                existing_diary = diaries.get(chat_id, {}).get(target_key, "").strip()
+                to_archive = [
+                    {
+                        "author": it.get("author"),
+                        "text": it.get("text", ""),
+                        "images": it.get("images"),
+                    }
+                    for it in hist
+                ]
+                archived_count = len(to_archive)
+
+            new_diary = call_archivist_llm(existing_diary, to_archive, scope_label)
+
+            with state_lock:
+                diaries.setdefault(chat_id, {})[target_key] = new_diary
+                # Оставляем 1 свежий раунд (до 3 сообщ.) для плавного продолжения, если историю не сбрасывали
+                if history_generations.get(chat_id, 0) == gen and len(histories.get(chat_id, [])) > 3:
+                    cut_idx = find_clean_cut_index(histories[chat_id], 3)
+                    if cut_idx > 0:
+                        histories[chat_id] = histories[chat_id][cut_idx:]
+                save_state()
+
+        safe_delete(chat_id, status.message_id)
+        send_formatted(
+            chat_id,
+            f"📒 Готово! Перенесла **{archived_count}** сообщений в дневник памяти ({scope_label}).\n"
+            f"Размер дневника сейчас: **{len(new_diary)}** / {MAX_DIARY_CHARS} симв.\n\n"
+            "Теперь можно спокойно продолжать обсуждение или нажать `/new` — всё важное уже зафиксировано в долгой памяти.",
+            reply_markup=diary_keyboard(),
+        )
+    except Exception as e:
+        safe_edit_error(chat_id, status.message_id, f"Не удалось сжать диалог в дневник:\n{short_err(e)}")
+
+
+def send_diary_view(chat_id: int):
+    target_key = get_diary_key(chat_id)
+    scope_label = get_diary_label(chat_id, target_key)
+    diary_text = get_diary_text(chat_id, target_key)
+
+    if not diary_text:
+        send_formatted(
+            chat_id,
+            f"📒 **Авто-дневник долгой памяти ({scope_label}) пока пуст.**\n\n"
+            f"Он заполняется сам в фоне, когда в чате накапливается больше {DIARY_TRIGGER_MSGS} сообщений "
+            f"(или {DIARY_TRIGGER_CHARS} симв.), либо вручную по команде `/diary сжать`.\n"
+            "При `/new` дневник сохраняется, а при переключении сериала подгружается свой отдельный дневник.",
+            reply_markup=diary_keyboard(),
+        )
+        return
+
+    if len(diary_text) > 6000:
+        safe_slug = re.sub(r"[^\w\-А-Яа-яёЁ]+", "_", target_key).strip("_") or "general"
+        buf = io.BytesIO(diary_text.encode("utf-8"))
+        buf.name = f"diary_{safe_slug}.txt"
+        bot.send_document(
+            chat_id,
+            buf,
+            caption=f"📒 Авто-дневник памяти ({scope_label}): {len(diary_text)} / {MAX_DIARY_CHARS} симв.",
+            reply_markup=diary_keyboard(),
+        )
+    else:
+        send_formatted(
+            chat_id,
+            f"📒 **Авто-дневник памяти ({scope_label})** — {len(diary_text)} / {MAX_DIARY_CHARS} симв.:\n\n"
+            f"{diary_text}",
+            reply_markup=diary_keyboard(),
+        )
+
+
+# =========================================================
+# 5. РАБОТА С МОДЕЛЯМИ ROUT.MY (ТЕКСТ + КАРТИНКИ + ГОЛОС)
 # =========================================================
 def build_user_content(chat_id: int, instruction: str) -> list:
-    history = histories.get(chat_id, [])[-MAX_HISTORY:]
+    with state_lock:
+        history = list(histories.get(chat_id, [])[-MAX_HISTORY:])
+        memo = project_memos.get(chat_id, "").strip()
+        active_name = active_projects.get(chat_id)
+        lore = ""
+        if active_name and active_name in projects.get(chat_id, {}):
+            lore = projects[chat_id][active_name].strip()
+
     labels = {"user": "Ира", "gemini": "Gemini", "gpt": "GPT"}
 
     visual_indices = [i for i, item in enumerate(history) if item.get("images")]
@@ -571,13 +909,10 @@ def build_user_content(chat_id: int, instruction: str) -> list:
     transcript = "\n\n".join(transcript_lines)
 
     context_parts = []
-    memo = project_memos.get(chat_id, "").strip()
     if memo:
         context_parts.append(f"Общие правила продакшна Иры (учитывай всегда):\n{memo}")
 
-    active_name = active_projects.get(chat_id)
-    if active_name and active_name in projects.get(chat_id, {}):
-        lore = projects[chat_id][active_name].strip()
+    if active_name and lore:
         context_parts.append(
             f"АКТИВНЫЙ СЕРИАЛ СЕЙЧАС: «{active_name}»\n"
             f"Лор, герои и вводные этого сериала (держи фокус именно на нём):\n{lore}"
@@ -617,6 +952,17 @@ def ask_model_with_fallback(chat_id: int, speaker: str, instruction: str) -> tup
         models_list = GPT_MODELS
         system_prompt = f"{GPT_CORE}\n\n{mode_info['gpt']}"
         temp = 0.6
+
+    # Подмешиваем авто-дневник долгой памяти прямо в system-промпт
+    diary_text = get_diary_text(chat_id)
+    if diary_text:
+        scope_label = get_diary_label(chat_id)
+        system_prompt += (
+            f"\n\n=== АВТО-ДНЕВНИК ДОЛГОЙ ПАМЯТИ ({scope_label}) ===\n"
+            f"Учитывай эти ранее утверждённые решения, факты и отклонённые Ирой варианты "
+            f"(если в свежей переписке ниже есть более новое решение — оно главнее):\n\n"
+            f"{diary_text}"
+        )
 
     user_content = build_user_content(chat_id, instruction)
     last_error = None
@@ -806,8 +1152,9 @@ def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
         return
     safe_delete(chat_id, status.message_id)
 
-    histories.setdefault(chat_id, []).append({"author": "gemini", "text": gemini_reply})
-    save_state()
+    with state_lock:
+        histories.setdefault(chat_id, []).append({"author": "gemini", "text": gemini_reply})
+        save_state()
     send_formatted(chat_id, f"🟣 **Gemini** (`{gemini_used}`):\n\n{gemini_reply}")
 
     status = bot.send_message(chat_id, "🟢 GPT читает и точит красный карандаш...")
@@ -818,13 +1165,17 @@ def run_council_round(chat_id: int, gemini_task: str, gpt_task: str):
         return
     safe_delete(chat_id, status.message_id)
 
-    histories[chat_id].append({"author": "gpt", "text": gpt_reply})
-    save_state()
+    with state_lock:
+        histories[chat_id].append({"author": "gpt", "text": gpt_reply})
+        save_state()
     send_formatted(
         chat_id,
         f"🟢 **GPT** (`{gpt_used}`):\n\n{gpt_reply}",
         reply_markup=main_keyboard(chat_id),
     )
+
+    # Проверяем, пора ли незаметно сжать старый хвост истории в авто-дневник
+    maybe_schedule_diary_compression(chat_id)
 
 
 def trigger_discussion(chat_id: int):
@@ -851,7 +1202,7 @@ def trigger_discussion(chat_id: int):
 
 
 # =========================================================
-# 5. КОМАНДЫ И ОБРАБОТЧИКИ TELEGRAM
+# 6. КОМАНДЫ И ОБРАБОТЧИКИ TELEGRAM
 # =========================================================
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
@@ -864,11 +1215,13 @@ def handle_start(message):
     histories.setdefault(chat_id, [])
     mode_title = MODES[get_mode(chat_id)]["title"]
     active_proj = active_projects.get(chat_id) or "не выбран"
+    diary_len = len(get_diary_text(chat_id))
 
     intro = (
         f"Продакшн-штаб в сборе!\n"
         f"Режим: **{mode_title}**\n"
-        f"Активный сериал: **{active_proj}**\n\n"
+        f"Активный сериал: **{active_proj}**\n"
+        f"Авто-дневник памяти: **{diary_len} симв.**\n\n"
         "Что я умею:\n"
         "• Пиши текстом, кидай **фото** (по одному или **альбомом сразу несколько штук** на сравнение), "
         "**скрины статистики**, **сценарии (.txt/.md)** или **короткие видео до 20 МБ** — "
@@ -876,15 +1229,49 @@ def handle_start(message):
         "• `/proj` (или кнопка **📁 Сериалы**) — полка сериалов.\n"
         "  — `/addproj Название` и с новой строки описание (или `.txt` с подписью `/addproj Название`) — добавить сериал.\n"
         "  — `/addlore текст` — дописать детали в активный сериал, `/showproj` — глянуть лор, `/delproj Название` — удалить.\n"
+        "• `/diary` (или кнопка **📒 Дневник**) — авто-дневник долгой памяти для активного сериала (сжимает старую переписку сам в фоне).\n"
+        "  — `/diary сжать` — сжать текущий диалог вручную (удобно перед `/new`).\n"
+        "  — `/diary clear` — очистить дневник активного сериала.\n"
         "• `/memo текст` — общие технические правила для всех проектов (`/memo clear` — очистить).\n"
         "• `/art описание` — нарисовать в **GPT Image** (в приоритете Sunburst 2.6; фото с подписью `/art правки` — перерисовка).\n"
         "• `/nano описание` — нарисовать в **NanoBanana 3** (быстро и экономно; фото с подписью `/nano правки` — перерисовка).\n"
         "• `/voice текст` (или `/voice м текст` для мужского голоса) — озвучить реплику через ElevenLabs в MP3.\n"
         "• `/undo 1` или `/undo 5` — убрать последние ходы из памяти.\n"
-        "• `/backup` — скачать файл со всеми сериалами и заметками (перешли его обратно, чтобы восстановить).\n"
-        "• `/new` — очистить текущий диалог (сериалы и `/memo` останутся на месте)."
+        "• `/backup` — скачать файл со всеми сериалами, дневниками и заметками (перешли его обратно, чтобы восстановить).\n"
+        "• `/new` — очистить текущий диалог (сериалы, `/diary` и `/memo` останутся на месте)."
     )
     send_formatted(chat_id, intro, reply_markup=modes_keyboard(chat_id))
+
+
+@bot.message_handler(commands=["diary", "дневник"])
+def handle_diary_cmd(message):
+    if not is_allowed(message.from_user.id):
+        return
+    chat_id = message.chat.id
+    parts = message.text.split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if not arg:
+        send_diary_view(chat_id)
+        return
+
+    if arg in ("сжать", "compact", "compress", "архив"):
+        run_manual_diary_compress(chat_id)
+        return
+
+    if arg in ("clear", "очистить", "удалить", "сброс"):
+        scope_label = get_diary_label(chat_id)
+        set_diary_text(chat_id, "")
+        bot.send_message(chat_id, f"🗑 Авто-дневник долгой памяти ({scope_label}) очищен.")
+        return
+
+    bot.send_message(
+        chat_id,
+        "Команды дневника памяти:\n"
+        "• /diary — посмотреть записи\n"
+        "• /diary сжать — вручную сжать текущий диалог в дневник\n"
+        "• /diary clear — очистить дневник",
+    )
 
 
 @bot.message_handler(commands=["new"])
@@ -892,11 +1279,19 @@ def handle_new(message):
     if not is_allowed(message.from_user.id):
         return
     chat_id = message.chat.id
-    histories[chat_id] = []
-    save_state()
+    with state_lock:
+        histories[chat_id] = []
+        bump_history_gen(chat_id)
+        save_state()
     active_proj = active_projects.get(chat_id)
-    proj_note = f" Активный сериал «{active_proj}» остался включён." if active_proj else ""
-    bot.send_message(chat_id, f"🧹 Память диалога очищена!{proj_note} Кидай новую задачу, фото или кусочек видео.")
+    diary_len = len(get_diary_text(chat_id))
+    notes = []
+    if active_proj:
+        notes.append(f"сериал «{active_proj}»")
+    if diary_len:
+        notes.append("авто-дневник памяти")
+    kept = f" ({' и '.join(notes)} остались на месте)." if notes else ""
+    bot.send_message(chat_id, f"🧹 Память текущего диалога очищена!{kept} Кидай новую задачу, фото или кусочек видео.")
 
 
 @bot.message_handler(commands=["undo", "откат"])
@@ -1004,13 +1399,14 @@ def handle_addproj(message):
         bot.send_message(chat_id, "Укажи и название сериала, и его описание.")
         return
 
-    projects.setdefault(chat_id, {})[name] = lore
-    active_projects[chat_id] = name
-    save_state()
+    with state_lock:
+        projects.setdefault(chat_id, {})[name] = lore
+        active_projects[chat_id] = name
+        save_state()
     send_formatted(
         chat_id,
         f"🎬 Сериал **«{name}»** сохранён на полку и сразу включён как активный!\n"
-        "Теперь Gemini и GPT будут учитывать его героев и мир.",
+        "Теперь Gemini и GPT будут учитывать его героев и мир (и вести под него отдельный `/diary`).",
         reply_markup=projects_keyboard(chat_id),
     )
 
@@ -1030,8 +1426,9 @@ def handle_addlore(message):
         bot.send_message(chat_id, "Напиши после /addlore новые детали сюжета или героев для активного сериала.")
         return
 
-    projects[chat_id][active] = projects[chat_id][active].rstrip() + "\n\n" + parts[1].strip()
-    save_state()
+    with state_lock:
+        projects[chat_id][active] = projects[chat_id][active].rstrip() + "\n\n" + parts[1].strip()
+        save_state()
     bot.send_message(chat_id, f"📝 Дописала новые детали в карточку сериала «{active}»!")
 
 
@@ -1064,11 +1461,14 @@ def handle_delproj(message):
         bot.send_message(chat_id, "Не нашла сериал с таким названием. Посмотри точный список в /proj.")
         return
 
-    chat_projs.pop(found, None)
-    if active_projects.get(chat_id) == found:
-        active_projects[chat_id] = None
-    save_state()
-    bot.send_message(chat_id, f"🗑 Сериал «{found}» удалён с полки.", reply_markup=projects_keyboard(chat_id))
+    with state_lock:
+        chat_projs.pop(found, None)
+        if chat_id in diaries:
+            diaries[chat_id].pop(found, None)
+        if active_projects.get(chat_id) == found:
+            active_projects[chat_id] = None
+        save_state()
+    bot.send_message(chat_id, f"🗑 Сериал «{found}» и его дневник удалены с полки.", reply_markup=projects_keyboard(chat_id))
 
 
 @bot.message_handler(commands=["backup", "бэкап"])
@@ -1084,7 +1484,7 @@ def handle_backup(message):
         bot.send_document(
             chat_id,
             f,
-            caption="💾 Резервная копия твоих сериалов, /memo и истории. Сохрани в «Избранное» — чтобы восстановить всё после пересборки сервера, просто отправь этот файл обратно сюда.",
+            caption="💾 Резервная копия твоих сериалов, авто-дневников, /memo и истории. Сохрани в «Избранное» — чтобы восстановить всё после пересборки сервера, просто отправь этот файл обратно сюда.",
         )
 
 
@@ -1251,12 +1651,13 @@ def process_photo_bytes(chat_id: int, photo_bytes: bytes, caption: str):
 
     b64_img = compress_image_to_b64(photo_bytes)
     user_text = caption if caption else "Посмотрите это фото и честно разберите, что тут хорошо, а что стоит исправить."
-    histories.setdefault(chat_id, []).append({
-        "author": "user",
-        "text": user_text,
-        "images": [{"label": "Фото от Иры", "b64": b64_img, "mime": "image/jpeg"}],
-    })
-    save_state()
+    with state_lock:
+        histories.setdefault(chat_id, []).append({
+            "author": "user",
+            "text": user_text,
+            "images": [{"label": "Фото от Иры", "b64": b64_img, "mime": "image/jpeg"}],
+        })
+        save_state()
     trigger_discussion(chat_id)
 
 
@@ -1312,12 +1713,10 @@ def flush_media_group(mg_id: str):
     if not items:
         return
 
-    # Если в альбоме оказалось всего 1 фото — обрабатываем как обычное
     if len(items) == 1:
         process_photo_bytes(chat_id, items[0][1], caption)
         return
 
-    # Если альбом отправили с командой /art или /nano — перерисовываем первое фото
     if re.match(r"^/(art|арт|рисуй|nano|нано|банан)\b", caption, flags=re.IGNORECASE):
         bot.send_message(chat_id, "Перерисовка по референсу работает с одним фото — взяла первое из альбома.")
         process_photo_bytes(chat_id, items[0][1], caption)
@@ -1345,12 +1744,13 @@ def flush_media_group(mg_id: str):
             "каждого варианта и скажите, какой лучше выбрать."
         )
 
-    histories.setdefault(chat_id, []).append({
-        "author": "user",
-        "text": user_text,
-        "images": images_payload,
-    })
-    save_state()
+    with state_lock:
+        histories.setdefault(chat_id, []).append({
+            "author": "user",
+            "text": user_text,
+            "images": images_payload,
+        })
+        save_state()
     trigger_discussion(chat_id)
 
 
@@ -1397,12 +1797,13 @@ def process_video_file(chat_id: int, file_id: str, file_size: int, caption: str)
         {"label": f"Кадр видео на {ts}", "b64": b64, "mime": "image/jpeg"}
         for ts, b64 in frames
     ]
-    histories.setdefault(chat_id, []).append({
-        "author": "user",
-        "text": user_text,
-        "images": images_payload,
-    })
-    save_state()
+    with state_lock:
+        histories.setdefault(chat_id, []).append({
+            "author": "user",
+            "text": user_text,
+            "images": images_payload,
+        })
+        save_state()
     trigger_discussion(chat_id)
 
 
@@ -1456,21 +1857,30 @@ def handle_document(message):
         raw = download_telegram_file(doc.file_id)
         try:
             data = json.loads(raw.decode("utf-8"))
-            for k, v in data.get("histories", {}).items():
-                histories[int(k)] = v
-            for k, v in data.get("chat_modes", {}).items():
-                chat_modes[int(k)] = v
-            for k, v in data.get("project_memos", {}).items():
-                project_memos[int(k)] = v
-            for k, v in data.get("projects", {}).items():
-                projects[int(k)] = v
-            for k, v in data.get("active_projects", {}).items():
-                active_projects[int(k)] = v
-            save_state()
+            with state_lock:
+                for k, v in data.get("histories", {}).items():
+                    histories[int(k)] = v
+                for k, v in data.get("chat_modes", {}).items():
+                    chat_modes[int(k)] = v
+                for k, v in data.get("project_memos", {}).items():
+                    project_memos[int(k)] = v
+                for k, v in data.get("projects", {}).items():
+                    projects[int(k)] = v
+                for k, v in data.get("active_projects", {}).items():
+                    active_projects[int(k)] = v
+                for k, v in data.get("diaries", {}).items():
+                    if isinstance(v, dict):
+                        diaries[int(k)] = v
+                    elif isinstance(v, str) and v.strip():
+                        diaries[int(k)] = {GENERAL_DIARY_KEY: v.strip()}
+                bump_history_gen(chat_id)
+                save_state()
             proj_count = len(projects.get(chat_id, {}))
+            diary_count = len(diaries.get(chat_id, {}))
             bot.send_message(
                 chat_id,
-                f"♻️ Бэкап восстановлен! Вернула сериалов на полку: {proj_count}, плюс /memo и историю.",
+                f"♻️ Бэкап восстановлен! Вернула сериалов на полку: {proj_count}, "
+                f"дневников памяти: {diary_count}, плюс /memo и историю.",
                 reply_markup=projects_keyboard(chat_id),
             )
             return
@@ -1495,9 +1905,10 @@ def handle_document(message):
             proj_name = re.sub(r"^/addproj(?:@\w+)?\s*", "", caption, flags=re.IGNORECASE).strip()
             if not proj_name:
                 proj_name = os.path.splitext(doc.file_name or "Сериал")[0]
-            projects.setdefault(chat_id, {})[proj_name] = content[:15000].strip()
-            active_projects[chat_id] = proj_name
-            save_state()
+            with state_lock:
+                projects.setdefault(chat_id, {})[proj_name] = content[:15000].strip()
+                active_projects[chat_id] = proj_name
+                save_state()
             send_formatted(
                 chat_id,
                 f"🎬 Сериал **«{proj_name}»** загружен из файла на полку и сразу включён!",
@@ -1510,8 +1921,9 @@ def handle_document(message):
 
         user_caption = caption if caption else "Изучите этот файл и выскажите свои мысли."
         full_text = f"[Файл: {doc.file_name}]\n{content}\n\nКомментарий Иры: {user_caption}"
-        histories.setdefault(chat_id, []).append({"author": "user", "text": full_text})
-        save_state()
+        with state_lock:
+            histories.setdefault(chat_id, []).append({"author": "user", "text": full_text})
+            save_state()
         trigger_discussion(chat_id)
         return
 
@@ -1528,8 +1940,9 @@ def handle_text(message):
         return
 
     chat_id = message.chat.id
-    histories.setdefault(chat_id, []).append({"author": "user", "text": message.text})
-    save_state()
+    with state_lock:
+        histories.setdefault(chat_id, []).append({"author": "user", "text": message.text})
+        save_state()
     trigger_discussion(chat_id)
 
 
@@ -1576,7 +1989,7 @@ def handle_callbacks(call):
         if val == "none":
             active_projects[chat_id] = None
             save_state()
-            bot.send_message(chat_id, "🚫 Переключились в режим без привязки к сериалу.")
+            bot.send_message(chat_id, "🚫 Переключились в режим без привязки к сериалу (подгружен общий дневник памяти).")
             return
 
         chat_projs = projects.get(chat_id, {})
@@ -1584,13 +1997,29 @@ def handle_callbacks(call):
         if found:
             active_projects[chat_id] = found
             save_state()
+            diary_len = len(get_diary_text(chat_id, found))
+            diary_note = f" В авто-дневнике сериала: {diary_len} симв." if diary_len else ""
             bot.send_message(
                 chat_id,
-                f"🎬 Активный сериал теперь: «{found}».\n"
-                "(Если начинаешь работу над ним с чистого листа, нажми /new — карточка сериала останется активной.)",
+                f"🎬 Активный сериал теперь: «{found}».{diary_note}\n"
+                "(Если начинаешь работу над ним с чистого листа, нажми /new — карточка и дневник сериала останутся активны.)",
             )
         else:
             bot.send_message(chat_id, "Этот сериал уже был удалён. Открой свежий список через /proj.")
+        return
+
+    if data == "open_diary":
+        send_diary_view(chat_id)
+        return
+
+    if data == "diary_compress":
+        run_manual_diary_compress(chat_id)
+        return
+
+    if data == "diary_clear":
+        scope_label = get_diary_label(chat_id)
+        set_diary_text(chat_id, "")
+        bot.send_message(chat_id, f"🗑 Авто-дневник долгой памяти ({scope_label}) очищен.")
         return
 
     if data == "undo_1":
@@ -1606,11 +2035,19 @@ def handle_callbacks(call):
         return
 
     if data == "reset":
-        histories[chat_id] = []
-        save_state()
+        with state_lock:
+            histories[chat_id] = []
+            bump_history_gen(chat_id)
+            save_state()
         active_proj = active_projects.get(chat_id)
-        note = f" (сериал «{active_proj}» остался активен)" if active_proj else ""
-        bot.send_message(chat_id, f"🧹 Тема закрыта, память очищена{note}! Кидай новую задачу.")
+        diary_len = len(get_diary_text(chat_id))
+        kept_parts = []
+        if active_proj:
+            kept_parts.append(f"сериал «{active_proj}»")
+        if diary_len:
+            kept_parts.append("авто-дневник памяти")
+        note = f" ({' и '.join(kept_parts)} остались на месте)" if kept_parts else ""
+        bot.send_message(chat_id, f"🧹 Тема закрыта, текущий диалог очищен{note}! Кидай новую задачу.")
         return
 
     if data in ("draw_gpt", "draw_last", "draw_nano"):
@@ -1715,13 +2152,15 @@ def handle_callbacks(call):
             return
         safe_delete(chat_id, status.message_id)
 
-        histories[chat_id].append({"author": "gpt", "text": final_reply})
-        save_state()
+        with state_lock:
+            histories[chat_id].append({"author": "gpt", "text": final_reply})
+            save_state()
         send_formatted(
             chat_id,
             f"🤝 **Общее решение консилиума** (`{used}`):\n\n{final_reply}",
             reply_markup=main_keyboard(chat_id),
         )
+        maybe_schedule_diary_compression(chat_id)
 
 
 if __name__ == "__main__":
